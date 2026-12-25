@@ -1,14 +1,18 @@
 #!/bin/bash
 # mac-check: inspect a second-hand Mac before buying it. Read-only.
 # Built from src/ by build.sh; edit src/template.sh, not mac-check.sh.
-VERSION=1.1.0
+VERSION=2.0.0
 
 usage() { cat <<'X'
-mac-check: inspect a second-hand Mac before you buy it. Read-only.
+mac-check: inspect a second-hand Apple Silicon Mac before you buy it.
 
-  mac-check                    full report
-  mac-check --redact           hide serial numbers (for sharing)
+  mac-check                    full report, changes nothing
+  mac-check --test-hardware    also test keyboard, screen, speakers, camera, ports by hand
   mac-check --battery-test 5   also run a 5 minute load test (unplug the charger first)
+  mac-check --speed-test       also measure SSD speed (writes a 1 GB file, then deletes it)
+  mac-check --full             all three tests above
+  mac-check --save [folder]    also save the report as a PDF (default: Desktop)
+  mac-check --redact           hide serial numbers (for sharing)
   sudo mac-check               also ask Apple whether a company manages this Mac
   mac-check --version | --help
 X
@@ -19,9 +23,13 @@ main() {
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 unset DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH; unalias -a
 
-REDACT=0; TEST_MIN=0
+REDACT=0; TEST_MIN=0; HANDS=0; SPEED=0; SAVE=""
 while [ $# -gt 0 ]; do case "$1" in
   --redact) REDACT=1;;
+  --test-hardware) HANDS=1;;
+  --speed-test) SPEED=1;;
+  --full) HANDS=1; SPEED=1; [ "$TEST_MIN" = 0 ] && TEST_MIN=5;;
+  --save) SAVE=$HOME/Desktop; case "${2:-}" in ''|-*) ;; *) SAVE=$2; shift;; esac;;
   --battery-test) shift; TEST_MIN=${1:-10};;
   --version) echo "mac-check $VERSION"; exit 0;;
   -h|--help) usage; exit 0;;
@@ -29,9 +37,11 @@ while [ $# -gt 0 ]; do case "$1" in
 esac; shift; done
 case "$TEST_MIN" in ''|*[!0-9]*) echo "--battery-test needs whole minutes" >&2; exit 64;; esac
 
+[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || { echo "mac-check supports Apple Silicon Macs (M1 and later) only." >&2; exit 1; }
+[ -z "$SAVE" ] || { [ -d "$SAVE" ] && [ -w "$SAVE" ]; } || { echo "Cannot save to $SAVE" >&2; exit 1; }
 TMP=$(mktemp -d) || exit 1
-LOADPIDS=""
-cleanup() { [ -n "$LOADPIDS" ] && kill $LOADPIDS 2>/dev/null; rm -rf "$TMP"; }
+LOADPIDS=""; SPF=""
+cleanup() { [ -n "$LOADPIDS" ] && kill $LOADPIDS 2>/dev/null; [ -n "$SPF" ] && rm -f "$SPF"; rm -rf "$TMP"; }
 trap cleanup EXIT; trap 'exit 130' INT TERM
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then D0=$'\e[2m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'; else D0= R= G= Y= B= N=; fi
 
@@ -62,26 +72,25 @@ NOW=$(date +%s)
 
 # ---------- collect ----------
 ioreg -rn AppleSmartBattery -w0 > "$TMP/batt" 2>/dev/null
+ioreg -rn AppleSmartBattery -l -w0 > "$TMP/battl" 2>/dev/null
 ioreg -lw0 > "$TMP/io" 2>/dev/null
 system_profiler -json SPHardwareDataType > "$TMP/hw" 2>/dev/null
 system_profiler -json SPPowerDataType > "$TMP/pw" 2>/dev/null
 js() { sed -nE "s/^ *\"$2\" : \"?([^\"]*[^\",])\"?,?\$/\1/p" "$TMP/$1" | head -1; }
-bv() { grep -oE "\"$1\" ?= ?[0-9]+" "$TMP/batt" | head -1 | grep -oE '[0-9]+$'; }
+bv() { grep -oE "\"$1\" ?= ?[0-9]+" "$TMP/batt" "$TMP/battl" -h | head -1 | grep -oE '[0-9]+$'; } # some models keep keys in child nodes
 
-MODEL=$(js hw machine_model); NAME=$(js hw machine_name); CHIP=$(js hw chip_type); [ -z "$CHIP" ] && CHIP=$(js hw cpu_type)
+MODEL=$(js hw machine_model); NAME=$(js hw machine_name); CHIP=$(js hw chip_type)
 PART=$(js hw model_number); MEM=$(js hw physical_memory); SERIAL=$(js hw serial_number)
 UDID=$(js hw provisioning_UDID); ALOCK=$(js hw activation_lock_status)
-OSV=$(sw_vers -productVersion); OSMAJ=${OSV%%.*}
+OSV=$(sw_vers -productVersion)
 SER_IO=$(ioreg -rd1 -c IOPlatformExpertDevice | awk -F'"' '/"IOPlatformSerialNumber"/{print $4}')
 
 # ---------- can the readings be trusted? ----------
 [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" = 1 ] && red "Running inside a virtual machine: every reading here may be invented."
 if csrutil status 2>/dev/null | grep -q 'status: enabled'; then ok "System Integrity Protection on."
 else red "System Integrity Protection is off or customised: macOS may be modified to lie. Erase, reinstall, then re-run."; fi
-if [ "$OSMAJ" -ge 11 ]; then
-  if csrutil authenticated-root status 2>/dev/null | grep -qi enabled; then ok "Sealed system volume on (system tools are Apple's originals)."
-  else red "Sealed system volume is off: system tools may be patched."; fi
-fi
+if csrutil authenticated-root status 2>/dev/null | grep -qi enabled; then ok "Sealed system volume on (system tools are Apple's originals)."
+else red "Sealed system volume is off: system tools may be patched."; fi
 BA=$(nvram boot-args 2>/dev/null | cut -f2-); [ -n "$BA" ] && warn "Custom boot-args set: $BA"
 for t in /usr/sbin/ioreg /usr/sbin/system_profiler /usr/bin/csrutil; do
   codesign --verify -R='anchor apple' "$t" 2>/dev/null || red "$t is not signed by Apple."
@@ -89,7 +98,7 @@ done
 [ -n "$SER_IO" ] && [ -n "$SERIAL" ] && [ "$SER_IO" != "$SERIAL" ] && red "Serial number differs between two system sources."
 [ -z "$SERIAL" ] && red "No serial number: logic board may have been reworked."
 
-# ---------- factory record (Apple Silicon; stored outside the user-erasable volume) ----------
+# ---------- factory record (stored outside the user-erasable volume) ----------
 HWV=/System/Volumes/Hardware
 FD=$HWV/FactoryData/System/Library/Caches/com.apple.factorydata
 MFG=""; MFGSRC=""; ACT=""
@@ -118,13 +127,9 @@ if [ -d "$FD" ]; then
     else warn "Display ID differs from factory record: screen was probably replaced."; fi
   else info "Could not confirm whether display is original on this model."; fi
 fi
-if [ -z "$MFG" ] && [ ${#SERIAL} = 12 ]; then # pre-2021 serials encode the half-year of manufacture
-  YC=$(echo "$SERIAL" | cut -c4); IDX=$(awk -v c="$YC" 'BEGIN{print index("CDFGHJKLMNPQRSTVWXYZ",c)-1}')
-  if [ "$IDX" -ge 0 ]; then
-    YR=$((2010+IDX/2)); [ "$IDX" -le 3 ] && [ "$OSMAJ" -ge 12 ] && YR=$((YR+10))
-    MFG=$(date -juf %Y%m%d "$YR$([ $((IDX%2)) = 0 ] && echo 0401 || echo 1001)" +%s); MFGSRC="serial number, +/- 3 months"
-  fi
-fi
+# Fallback: volumes created at the factory. An erase keeps them, a DFU restore may not.
+if [ -z "$MFG" ]; then for f in "$HWV" /System/Volumes/iSCPreboot; do
+  MFG=$(birth "$f"); [ -n "$MFG" ] && { MFGSRC="factory volume timestamp, less certain"; break; }; done; fi
 U=$HWV/MobileActivation/ucrt/ucrt.pem
 if [ -f "$U" ]; then
   AD=$(sed 's/\(-----END CERTIFICATE-----\).*/\1/' "$U" | openssl x509 -noout -startdate 2>/dev/null | cut -d= -f2)
@@ -135,77 +140,46 @@ SETUP=$(birth /var/db/.AppleSetupDone)
 
 # ---------- SSD ----------
 base64 -D > "$TMP/s.gz" <<'B64'
-H4sIAAAAAAACA+2deXgUVbbAb3cnoSMhLEFocKHFDdwSkjQJKtJNJzHRkMROggwuRaVSSXfSdMfqakir82wGwhgxfmkf+nBHnUGI
-+mTcnqJCRAZ483SMiIjLYFxptzcaByQq9ju36nZSXdlw+b73h+f3fbfuOefeOnXuUrey1O3+249bthJCjAZCRkFuIsQOWX43HNLB
-lkYUwpB2b6Y2giAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiDIr86r33354yhCDCaQjZAyIDWn
-ENJCrEr5FEjFkDiuwnFx4eJCV/lAH4ZjuA71s99A/VQVLqoa5PxxuhOYnqxJRIlDFpvl/mp6f50pqr87k/r1BJKUDzPQnB+QgzWB
-If0tHq36q9PoWszMX0qCP84teptEabD4mL+3Nbpx2PiEgCx5fPVDxHdnmuovy9CvazHqms9xQd9yj6+W8/jq/IP4e3mM6m+RRjeO
-MK5RxU+Bo8rBOcvLKqvi45cwrrrcxJKRmaCdddqGDuVvvWZ+mIaJi+Pq/XKCnuhvPfOXxcrX6/zR8Rw/ZDs1BVZdO61Dt1ONw8tz
-gdDSGr+Xa5KlIf3dqNG1cdEP6Zic0K5aXub17ezXb2T+zBrdNMJ4qvd7aUnZpYUFJfG5kcXaae/XKd3m/ntYuw5MJyScxerRrhgH
-+W5N+X7Qu+CEjdmqK9o/FuoP9Km02Tawg5HebhVk4JyO1x+KcC4hMwaxp7MhordJZjAgZXo9NZm1IW8tKz+B+RWmZbVd/17eysjj
-f8xakXNSdTY7T20jRGU6QZHVvrQ3nKVbwuDaYcsg608au7csfXMiw0C9ZlaGArK4NLPUUyPxUiizSOKXisv9UmMgs6T8Uo98Xl3c
-kLlQlAIevy+Q6VCL+vy6NX5TjQ/CUn77cH6dfkks8gd9MIHA3eAXSKzDrpOvuY5pRnmyEn+8LyGplzxv/nnQr54atd1nsP7Zn63O
-xZlMp+NNOYnpFXmEtBuO/flVXdz6seNyx0JHtaOqsnjFF/kQVPGa5I9TaUaKWwu7itvuefloLLZLGanSNbYtqTSb+xxks2KzDpe2
-9pS29kbL4HlR0rpDY7lQsewEZ2HF2bjiNtvfIfTS1m+j2VAG6nuKehBOiFqTqLvS1k+KW9+OloPyLO2d4ta2Trh2S+fYlm1w/TUv
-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
-l4i6LcSoTte8CquRpB3bE7xv14nBfa4NyJ2Tm2uzZefbhPw52XXZQg6fI/I2oUbIE3Jn52XzYl5WHlkXsraXPSymB5tvTr5k/WZX
-WUN4266pD557ZE/ehsnO3tUjXfSSE1ad/WFN76EUS86DoQu+3+ZPuumV5ZnJd39Qa9prPvWJF55/4/ePyWeevPaeC19J32K8rfKP
-L5/yhHD26cHzv9l59ZL/bap+8/vCFx+eJk7fc0Zmt2tzydf/zDn13884//opt382feddr6Rb7s3+t7T7Lm95ID9YXxu+6evLn1rT
-8O09945/UkyyfplS/cgD0IUGdudCl4/GNwYRBEEQ5KdA9//H/wX//7r/3647gek/df9/F/u9zpvUrw+/v374/f8XsvcgOjW61l98
-/39agr+h9///wPzt1+i/ZP//Xt3+/72/cP9/Unri/n+q/6z9/3bduOryn7z/367b/2//hfv/7br9//aB+//HDdlOTUFY187w0O1U
-4xhh/z/zF9bo+v3/kxLaNfz+/3A4cT9NOPwz9/936trJbojNI+3/72T7/zt1+/9Bp1v91m1P3P/ftV2N4cgOQmaMsP9/8jDtWLJD
-3XOu51j3/1fPuLI185zzL/rz/+zaUX/WwVE/d/9/F+7/V4jv/9+9PXH/Px1vSnz/v3XXT9v/r+cH/5ZN39UbNh3hjJsOX27a9K/y
-pE1Hr0vedNRpiMRMqa/BuLSbeXuv2WDv3WiaeiSWSZ7NAVtgsb03F/K1V9t7Yej2GCB9YMro+NA0sSPFQNYeMpEOvR2avfYbsCs+
-q+29RvB5CsiQIkYoU+QwiXSbju+g5xwlZO0HT5AI+HG9D7bJUGcJIbl20N8lZGJ3pv3ZVLDBJMw9HPd7mb03g8Z3ICcyEfzbQH7K
-aIh8lxx2fZ95+57rTnm454KqnT3XnfVxz7djwq67z791z91T1/eceNO7Pe8uivZ0myZ1vA/X/gCuR2OGx4vrMMQBg/fkEbjGAZB7
-Ie+CfJ6JfO4wkKpuk6VDjd0QeQXssOY+qbbLGHmVnjua2GIZpDc2jTz73alkzvcmovSZ4/iw6wND2PXSxLDrtGlhV6El7No5Nex6
-yBx2wbCupdf7Fur/EK8P5X+AMtNJYVfS6LAr2Rh2rc4Iu86E/DnaV1D/w5Uk8lGA9iFth6WD2mERtB3JsPfuTyFPxkaTXrPJ3jsl
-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
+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
+JOpIW9oZtSoDDKRTHRAqxmqZgHTIVJ3RWDGH0PR5d99LNpuE+If/+fxmnnmfj3ef9/t9zz+Cxy5+/r9sQjgCOEByQZozCHmUeKiL
+TAe5C0QQqorvLN1YyleSYXBkbGieLo7mqSndUDPC9z7bB8xOtwgx+qHLzfpgNXu+4xlmvnDaoO2w5k0jcaspCJoerdVGzXd7lpnv
+gMW25nOxfNlD8glBOdwoqyPku8TydVnsK/dP0nQ1FKkfpX//YIu3iBu0rThs0yoI0UhTKBIQQpE6ZYR8aRPMfBsstmOMde0x8pQU
+1xQL/sqK6prU+g1ZV1vpZEJzTzTHWWcd6Gj5dlv2h/MK/RKEekUfYg/Nt5vlW8Tiu235Mli/Rh6nJRC3jTM++jjNfoRFQYttrlXC
+QqOujpovbrGt/RoHMnXIuAKiLtrHaUnH8rkstnOM9TTP++ryilWlJeWpvXHANk52IPa5Bs+w9R6YC00tYvXoPE6EstMS7wL7AHzQ
+dtBcAzo/bnpeD5p96DtMyDxwwvEgVWT4nqYy7Qrj2ATf3zCCH7azcbPRY5If1dT8cKg2PxALB1j8ataPdfPu+2X+zbcuf+HvRw/X
+Lzg/bjH7zhwj9Mp5taGbc+l7YIFtv8yD8bvZ/WMlm50t98CeyOVo1vzqmKbLm/NXh2pVUY3ll6niZrlJURu0/PLKVSF9YV3Kkb9e
+VrWQEtHyi83QQN6gJW+m43m4yp+8Ul6/osplSjQCGwjSjdzA0DqsnaWWdpzzKtON/qfmEsRscuHKhTCvoVpz3Dew+ek8aO7F+cym
+602ZxWzPUUJavsuDMgqXlNfbL9Zz7X2Co/3CPc72/1amtV/emt5+2c8l+p2Z78G6tLhEX9LF+ZJ7nTP6+vPJa0vAp230JQugbL3f
+l4SlO8GBnHXmdnzizOvI4Ejr107SYffDsFu/Ar+Rc50v6YCcc0AHSTggZuhxkuh2Tumg31wmpPXsn0gC8vBnwDcN6mwipMAH9seE
+5HXn+17LBB9swoILqbxrfclc2r/TSxJ5kN8L+p8dXOJiepz/Nv/JE1vnvNR7W82R3q0L/t37TU6cf/rWx088PWN378ydH/d+vKGn
+t9s5teMMtH0W2qN9hueFvwD9gMXb3wdtnAY9CeVxKFc4yafFHKnpdro7zL5ziXfBD3fufnNcjsQx+m0W8fbnkmT/bPLaxWvJsm+d
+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
 B64
 gunzip -c "$TMP/s.gz" > "$TMP/s" 2>/dev/null; chmod +x "$TMP/s"
 # macOS lets one process at a time read SMART, so retry if something else holds it.
@@ -213,6 +187,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do "$TMP/s" > "$TMP/smart" 2>/dev/null && break; 
 sv() { sed -n "s/^$1=//p" "$TMP/smart"; }
 S_USED=$(sv used); S_W=$(sv written_gb); S_R=$(sv read_gb); S_H=$(sv power_on_hours); S_PC=$(sv power_cycles)
 S_US=$(sv unsafe_shutdowns); S_ERR=$(sv media_errors); S_CW=$(sv critical_warning); S_SP=$(sv spare)
+DSM=$(diskutil info disk0 2>/dev/null | sed -nE 's/^ *SMART Status: *//p')
 DISK=$(diskutil info disk0 2>/dev/null | sed -nE 's/^ *Disk Size: *([^(]*[^ (]).*/\1/p')
 
 # ---------- battery ----------
@@ -220,8 +195,10 @@ CYC=$(bv CycleCount); DES=$(bv DesignCapacity); RAW=$(bv AppleRawMaxCapacity); N
 VOLT=$(bv Voltage); BSER=$(sed -nE 's/^[ |]*"(Serial|BatterySerialNumber)" = "(.*)"/\2/p' "$TMP/batt" | head -1)
 UIH=$(js pw sppower_battery_health_maximum_capacity | tr -dc 0-9); BCOND=$(js pw sppower_battery_health)
 HASB=0; num "$CYC" && num "$DES" && [ "$DES" -gt 0 ] && HASB=1
+LOWCYC=0
 [ -z "$NOM" ] && NOM=$RAW
 HEALTH=""; [ $HASB = 1 ] && num "$NOM" && HEALTH=$((NOM*100/DES))
+HRAW=$HEALTH; [ $HASB = 1 ] && [ -z "$HEALTH" ] && num "$UIH" && HEALTH=$UIH  # fallback: figure shown by macOS
 # Older 17-char Apple part serials: site(3) year(1) week(2) weekday(1). Newer ones are random, so range-check.
 BMFG=""
 if echo "$BSER" | grep -qE '^[A-Z0-9]{3}[0-9](0[1-9]|[1-4][0-9]|5[0-3])[1-7][A-Z0-9]{10}$'; then
@@ -230,12 +207,61 @@ if echo "$BSER" | grep -qE '^[A-Z0-9]{3}[0-9](0[1-9]|[1-4][0-9]|5[0-3])[1-7][A-Z
   [ $BMFG -gt $NOW ] && BMFG=""
 fi
 
+# Running-time counters inside the battery's gauge chip. The unit is only certain when the two agree:
+# one temperature sample per 225 s, so 16 samples per operating hour.
+gv() { grep -oE "\"$1\" ?= ?[0-9]+" "$TMP/battl" | head -1 | grep -oE '[0-9]+$'; }
+G_HRS=$(gv TotalOperatingTime); G_SMP=$(gv TemperatureSamples); G_LQ=$(gv CycleCountLastQmax)
+G_CHIP=$(sed -nE 's/^[ |]*"DeviceName" = "(.*)"/\1/p' "$TMP/batt" | head -1)
+
+# ---------- company record cached by Setup Assistant (readable without sudo) ----------
+CC=/var/db/ConfigurationProfiles/Settings; ABM=""; ABMF=""
+for f in "$CC/.cloudConfigNoActivationRecord" "$CC/.cloudConfigRecordNotFound"; do [ -e "$f" ] && ABM=no && ABMF=$f; done
+for f in "$CC/.cloudConfigHasActivationRecord" "$CC/.cloudConfigRecordFound"; do [ -e "$f" ] && ABM=yes && ABMF=$f; done
+ABMD=""; [ -n "$ABMF" ] && ABMD=$(stat -f %m "$ABMF" 2>/dev/null)
+
+# ---------- kernel panics in saved logs ----------
+DR=/Library/Logs/DiagnosticReports; PANICS=""; PLAST=""
+if [ -r "$DR" ] && [ -x "$DR" ]; then
+  find "$DR" -type f -iname '*panic*' -exec stat -f %m {} + 2>/dev/null | sort -n > "$TMP/panics"
+  PANICS=$(($(wc -l < "$TMP/panics"))); PLAST=$(tail -1 "$TMP/panics")
+fi
+
+# ---------- built-in devices macOS can see ----------
+system_profiler -json SPCameraDataType SPAudioDataType SPBluetoothDataType SPThunderboltDataType > "$TMP/dev" 2>/dev/null
+case "$NAME" in MacBook*) LAPTOP=1;; *) LAPTOP=0;; esac
+aud() { awk -v k="coreaudio_device_$1" '/"_name"/{h=0} index($0,k){h=1} /device_type_builtin/&&h{print "yes"; exit}' "$TMP/dev"; }
+DEV_SPK=$(aud output); DEV_MIC=$(aud input)
+DEV_CAM=$(grep -qE '"spcamera_model-id" : "(FaceTime|MacBook|iMac|Built)' "$TMP/dev" && echo yes)
+DEV_WIFI=$(networksetup -listallhardwareports 2>/dev/null | grep -q 'Port: Wi-Fi' && echo yes)
+DEV_BT=$(grep -q '"controller_state"' "$TMP/dev" && echo yes)
+DEV_TID=$(bioutil -rs 2>/dev/null | grep -q 'functionality: 1' && echo yes)
+DEV_PAD=$(grep -q 'AppleMultitouchTrackpad' "$TMP/io" && echo yes)
+DEV_TB=$(($(grep '"receptacle_id_key"' "$TMP/dev" | sort -u | wc -l)))
+
 # ---------- age ----------
-AGED=""; [ -n "$MFG" ] && AGED=$(( (NOW-MFG)/86400 )); [ "${AGED:-1}" -lt 1 ] && AGED=1
+# Model release month: last-resort upper limit on age when no build date is readable.
+case "$MODEL" in
+  MacBookAir10,1|MacBookPro17,1|Macmini9,1) REL=202011;; iMac21,[12]) REL=202104;; MacBookPro18,*) REL=202110;;
+  Mac13,[12]) REL=202203;; Mac14,7) REL=202206;; Mac14,2) REL=202207;; Mac14,[3569]|Mac14,10|Mac14,12) REL=202301;;
+  Mac14,8|Mac14,1[345]) REL=202306;; Mac15,12|Mac15,13) REL=202403;; Mac15,14|Mac16,9|Mac16,12|Mac16,13) REL=202503;;
+  Mac15,*) REL=202310;; Mac16,*) REL=202411;; Mac17,2) REL=202510;; *) REL="";; esac
+AGED=""
+if [ -n "$MFG" ]; then AGED=$(( (NOW-MFG)/86400 ))
+elif [ -n "$REL" ]; then RELT=$(date -juf %Y%m%d%H%M%S "${REL}01000000" +%s); AGED=$(( (NOW-RELT)/86400 )); fi
+[ "${AGED:-1}" -lt 1 ] && AGED=1
 # Activation is re-issued after an erase, so only trust it as start of use when it is not recent.
-USED=$AGED; USESRC="since manufacture (upper bound)"
+USED=$AGED; USESRC="since manufacture (upper bound)"; [ -z "$MFG" ] && USESRC="since model release (upper bound)"
 if [ -n "$ACT" ] && [ $((NOW-ACT)) -gt 7776000 ]; then USED=$(( (NOW-ACT)/86400 )); USESRC="since activation on $(day "$ACT")"; fi
 yrs() { calc "%.1f years" "$1/365.25"; }
+CLOCK="" # battery running time in days, only when both counters agree
+GAP=0
+if num "$G_HRS" && num "$G_SMP" && [ "$G_HRS" -gt 0 ] && [ "$G_SMP" -ge 500 ]; then
+  GAP=$(( (G_SMP*100/16 - G_HRS*100) / G_HRS )); GAP=${GAP#-}; [ $GAP -le 5 ] && CLOCK=$((G_HRS/24))
+elif [ -n "$MFG" ]; then
+  # Only one counter: its unit is a guess, so use it only when it lands on the Mac's age.
+  ONE=""; if num "$G_HRS" && [ "$G_HRS" -gt 0 ]; then ONE=$((G_HRS/24)); elif num "$G_SMP" && [ "$G_SMP" -ge 500 ]; then ONE=$((G_SMP/384)); fi
+  if [ -n "$ONE" ]; then D=$((AGED-ONE)); [ ${D#-} -le 180 ] && CLOCK=$ONE; fi
+fi
 
 # ---------- usage estimate from SSD counters (these survive an erase) ----------
 # Assumed typical daily use, low to high: 1.5-5 active hours, 20-80 GB written, 1-3 power cycles.
@@ -272,7 +298,8 @@ row "macOS" "$OSV"
 
 head1 "AGE"
 if [ -n "$MFG" ]; then row "Manufactured" "$(day "$MFG")  ($MFGSRC)"; row "Age" "$(yrs "$AGED")"
-else row "Manufactured" "unknown; check serial at checkcoverage.apple.com"; fi
+elif [ -n "$AGED" ]; then row "Manufactured" "not readable; model released $(date -r "$RELT" '+%b %Y')"
+else row "Manufactured" "not readable; check serial at checkcoverage.apple.com"; fi
 [ -n "$BMFG" ] && row "Battery manufactured" "week of $(day $BMFG)  (from its serial, best guess)"
 [ -n "$ACT" ] && row "Latest activation on record" "$(day "$ACT")${ACTB:+  (macOS build $ACTB)}"
 [ -n "$SETUP" ] && row "Current macOS set up" "$(day "$SETUP")"
@@ -287,9 +314,10 @@ head1 "BATTERY"
 if [ $HASB = 1 ]; then
   row "Cycle count" "$CYC of 1000 rated"
   row "Health shown by macOS" "${UIH:-n/a}%, condition: ${BCOND:-n/a}"
-  row "Health from raw capacity" "${HEALTH:-n/a}%  ($NOM of $DES mAh)"
+  if [ -n "$HRAW" ]; then row "Health from raw capacity" "$HRAW%  ($NOM of $DES mAh)"; else row "Health from raw capacity" "not provided by this battery chip"; fi
   row "Full charge now" "${RAW:-n/a} mAh"
   row "Battery serial" "$(hide "$BSER")"
+  [ -n "$CLOCK" ] && row "Battery clock" "$(yrs "$CLOCK") running  (from the battery chip)"
   [ -n "$USED" ] && row "Average use" "$(calc %.1f "$CYC*7/$USED") cycles/week $USESRC"
 else row "Battery" "none found (desktop Mac?)"; fi
 
@@ -310,7 +338,16 @@ if [ -n "$S_W" ]; then
     fi
     row "Cannot be newer than" "$((S_H/24)) days (hours counter running nonstop)"
   fi
-else row "SMART" "not readable (older SATA drive, or access blocked)"; fi
+else row "Wear data" "not readable; basic status: ${DSM:-unknown}"; fi
+
+head1 "BUILT-IN DEVICES"
+MISSING=""
+dev() { row "$1" "$([ -n "$2" ] && echo found || echo "NOT FOUND")"; [ -z "$2" ] && MISSING="$MISSING${MISSING:+, }$1"; }
+dev "Wi-Fi" "$DEV_WIFI"; dev "Bluetooth" "$DEV_BT"; dev "Speakers" "$DEV_SPK"
+if [ $LAPTOP = 1 ]; then dev "Microphone" "$DEV_MIC"; dev "Camera" "$DEV_CAM"; dev "Trackpad" "$DEV_PAD"; dev "Touch ID" "$DEV_TID"; fi
+row "Thunderbolt / USB4 ports" "$DEV_TB"
+if [ -n "$MISSING" ]; then warn "Not detected: $MISSING. Broken, disconnected or switched off."
+else ok "All expected built-in devices detected (not proof that they work well)."; fi
 
 # ---------- analysis: SSD ----------
 if [ -n "$S_W" ]; then
@@ -320,10 +357,13 @@ if [ -n "$S_W" ]; then
   elif [ "$S_USED" -ge 40 ]; then warn "SSD ${S_USED}% worn."; lose 20
   elif [ "$S_USED" -ge 15 ]; then info "SSD ${S_USED}% worn: noticeable use, long life left."; lose 7
   else ok "SSD wear low (${S_USED}%)."; fi
-  [ -n "$AGED" ] && [ -n "$MFG" ] && [ "$S_H" -gt $((AGED*24+4392)) ] && red "SSD hours exceed the machine's age: build date or SMART data is false."
+  [ -n "$AGED" ] && [ "$S_H" -gt $((AGED*24+4392)) ] && red "SSD hours exceed the machine's age: build date or SMART data is false."
   if [ -n "$MFG" ] && [ "$AGED" -gt 365 ] && [ "$S_W" -lt 500 ]; then
     warn "SSD almost unused on a $(yrs "$AGED") old Mac: barely used, or SSD/logic board replaced. Ask."; fi
-else warn "No SSD data, so battery claims cannot be cross-checked."; fi
+else
+  case "$DSM" in Verified) info "SSD wear not readable. macOS reports basic SSD status as Verified.";;
+    Failing) red "macOS reports the SSD is failing. Do not buy."; lose 50;; esac
+  warn "No SSD data, so battery claims cannot be cross-checked."; fi
 
 # ---------- analysis: battery, including tampering ----------
 if [ $HASB = 1 ]; then
@@ -340,13 +380,29 @@ if [ $HASB = 1 ]; then
   [ "$H" -gt 112 ] && red "Capacity ${H}% of design is not credible: rewritten battery chip."
   [ "$CYC" -ge 300 ] && [ "$H" -ge 99 ] && red "$CYC cycles with ${H}% health is not credible: capacity was probably reset."
   [ "$CYC" -lt 60 ] && [ "$H" -lt 85 ] && red "Only $CYC cycles but ${H}% health: cycle count was probably reset."
-  if [ -n "$MFG" ] && [ -n "$BMFG" ]; then
-    D=$(( (BMFG-MFG)/86400 ))
-    if [ $D -gt 60 ]; then warn "Battery made about $((D/30)) months after the Mac: replaced. Ask for the Apple invoice."
-    elif [ $D -lt -400 ]; then warn "Battery made over a year before the Mac: possibly a transplanted pack."
-    else ok "Battery date fits Mac build date: consistent with original battery."; fi
-  else info "Battery serial carries no readable date: originality not confirmed."; fi
-  if [ -n "$S_W" ] && [ "$CYC" -lt 60 ] && { [ "$S_H" -gt 800 ] || [ "$S_W" -gt 20000 ]; }; then
+  # Is this the battery the Mac was built with? Compare its serial date and its internal clock with the Mac.
+  SER_D=""; CLK_D=""
+  if [ -n "$MFG" ]; then
+    [ -n "$BMFG" ] && SER_D=$(( (BMFG-MFG)/86400 ))
+    [ -n "$CLOCK" ] && CLK_D=$((AGED-CLOCK))
+  fi
+  if [ -n "$SER_D" ] && [ "$SER_D" -gt 60 ]; then warn "Battery made about $((SER_D/30)) months after the Mac: replaced. Ask for the Apple invoice."
+  elif [ -n "$CLK_D" ] && [ "$CLK_D" -gt 180 ]; then
+    warn "Battery clock shows only $(yrs "$CLOCK") of running on a $(yrs "$AGED") old Mac: battery replaced or its chip reset. Ask for the Apple invoice."
+  elif { [ -n "$SER_D" ] && [ "$SER_D" -lt -400 ]; } || { [ -n "$CLK_D" ] && [ "$CLK_D" -lt -400 ]; }; then
+    warn "Battery is over a year older than the Mac: possibly a transplanted pack."
+  elif [ -n "$CLK_D" ]; then ok "Battery clock ($(yrs "$CLOCK")) matches the Mac's age: consistent with original battery."
+  elif [ -n "$SER_D" ]; then ok "Battery date fits Mac build date: consistent with original battery."
+  elif [ -z "$MFG" ] && [ -n "$CLOCK" ]; then info "Battery has been running for $(yrs "$CLOCK"). The Mac is probably at least that old."
+  elif [ -n "$E_LO" ] && [ $((CYC*14)) -lt "$E_LO" ]; then LOWCYC=1  # last fallback: under a cycle per two weeks of SSD use
+    warn "Battery age not readable, and $CYC cycles is low for the use the SSD shows ($EST): battery replaced, count reset, or mostly plugged in."
+  elif [ -n "$E_LO" ]; then info "Battery age not readable, so originality not confirmed. Its cycle count is plausible for the use the SSD shows."
+  else info "Battery age not readable: originality not confirmed."; fi
+  if [ "$G_CHIP" = bq40z651 ] && [ "$GAP" -ge 20 ]; then
+    red "Two clocks inside the battery chip disagree by ${GAP}%: chip data was probably rewritten."; fi
+  if num "$G_LQ" && [ "$G_LQ" -gt "$CYC" ]; then
+    red "Battery was last calibrated at cycle $G_LQ but now claims $CYC cycles: cycle count was rolled back."; fi
+  if [ $LOWCYC = 0 ] && [ -n "$S_W" ] && [ "$CYC" -lt 60 ] && { [ "$S_H" -gt 800 ] || [ "$S_W" -gt 20000 ]; }; then
     warn "Only $CYC cycles, yet SSD shows heavy use ($S_H h, $((S_W/1000)) TB written): battery replaced, count reset, or always plugged in."; fi
   # Expected pack energy in Wh (Apple specs): catches a wrong or fake pack
   case "$MODEL" in
@@ -367,11 +423,21 @@ case "$ALOCK" in *enabled*) red "Activation Lock is ON. Seller must sign out of 
 ENR=$(profiles status -type enrollment 2>/dev/null)
 if echo "$ENR" | grep -qE ': Yes'; then red "Managed by a company or school (MDM). It can be locked remotely. Do not buy."
 else info "Not currently enrolled in company management."; fi
+case "$ABM" in
+  yes) red "Setup record says a company or school owns this Mac. It can lock itself after an erase. Do not buy.";;
+  no) info "Apple had no company record for this Mac${ABMD:+ when last checked on $(day "$ABMD")}. The erase test confirms it for today.";;
+esac
 if [ "$(id -u)" = 0 ]; then
   DEP=$(profiles show -type enrollment 2>&1)
   if echo "$DEP" | grep -qE 'ConfigurationURL|OrganizationName'; then red "Apple lists this Mac as owned by an organisation. Do not buy."
   else info "Apple enrollment lookup returned no organisation (needs internet to be meaningful)."; fi
-else info "Run with sudo + internet to also check Apple's company-ownership list."; fi
+else info "Run with sudo + internet to ask Apple again about company ownership."; fi
+
+# ---------- crash history ----------
+if [ -z "$PANICS" ]; then info "Crash logs not readable from this account (needs an admin user)."
+elif [ "$PANICS" -ge 3 ]; then warn "$PANICS kernel panic logs, latest $(day "$PLAST"): possible hardware fault. Run Apple Diagnostics."
+elif [ "$PANICS" -gt 0 ]; then info "$PANICS kernel panic log(s), latest $(day "$PLAST"). An occasional one is usually software."
+else ok "No kernel panics in saved logs (an erase clears these)."; fi
 
 # ---------- optional load test ----------
 if [ "$TEST_MIN" -gt 0 ] && [ $HASB = 1 ]; then
@@ -398,8 +464,103 @@ if [ "$TEST_MIN" -gt 0 ] && [ $HASB = 1 ]; then
   fi
 fi
 
+# ---------- optional SSD speed test ----------
+if [ $SPEED = 1 ]; then
+  head1 "SSD SPEED"
+  SPD=/private/tmp; FREE=$(df -m "$SPD" | awk 'NR==2{print $4}')
+  if ! num "$FREE" || [ "$FREE" -lt 5000 ]; then row "Not run" "needs 5 GB of free space"
+  else
+    printf '  Measuring SSD speed...\n' >&3
+    SPF=$(mktemp "$SPD/mac-check.XXXXXX")
+    mbs() { sed -nE 's/.*\(([0-9]+) bytes\/sec.*/\1/p' | awk '{printf "%d", $1/1000000}'; }
+    WR=$(dd if=/dev/zero of="$SPF" bs=16m count=64 oflag=direct 2>&1 | mbs)
+    RD=$(dd if="$SPF" of=/dev/null bs=16m iflag=direct 2>&1 | mbs); rm -f "$SPF"; SPF=""
+    if num "$WR" && num "$RD"; then
+      row "Write / read" "$WR / $RD MB/s  (1 GB, single stream)"
+      if [ "$WR" -lt 300 ] || [ "$RD" -lt 300 ]; then warn "SSD is unusually slow ($WR / $RD MB/s). Close other apps and repeat; if still slow, suspect a fault."
+      else ok "SSD speed normal in a quick test."; fi
+    else row "Result" "could not be measured"; fi
+  fi
+fi
+
+# ---------- optional by-hand hardware test ----------
+if [ $HANDS = 1 ]; then
+  head1 "TESTED BY HAND"
+  if ! { : < /dev/tty; } 2>/dev/null; then row "Not run" "needs an interactive Terminal"
+  else
+    ask() { # name, instruction, points lost on failure
+      local a; while :; do printf '\n  %s%s%s: %s\n  Works? [y]es / [n]o / [s]kip: ' "$B" "$1" "$N" "$2" > /dev/tty
+        read -r a < /dev/tty || a=s
+        case "$a" in [yY]*) row "$1" "OK"; HOK=$((HOK+1)); return;; [nN]*) row "$1" "FAILED"; warn "$1 failed the by-hand test."; lose "$3"; return;;
+          [sS]*) row "$1" "skipped"; HSKIP="$HSKIP${HSKIP:+, }$1"; return;; esac; done; }
+    HOK=0; HSKIP=""
+    cat > "$TMP/hardware-test.html" <<'HTML'
+<!doctype html><meta charset="utf-8"><title>mac-check hardware test</title>
+<style>
+body{font:15px -apple-system,sans-serif;margin:0 auto;padding:24px;max-width:900px;background:#fff;color:#111}
+h1{font-size:24px;margin:0}h2{font-size:17px;margin:28px 0 6px}p{margin:0 0 10px;color:#555}
+button{font:inherit;padding:8px 14px;margin:0 8px 8px 0;border:1px solid #888;border-radius:8px;background:#f4f4f4;color:#111}
+.r{display:flex;gap:5px;margin-bottom:5px}.k{flex:1;padding:11px 0;text-align:center;font-size:12px;border:1px solid #bbb;border-radius:6px}
+.k.on{background:#1a7f37;color:#fff;border-color:#1a7f37}canvas{border:1px solid #888;border-radius:8px;width:100%;height:220px;display:block}
+#s{display:none;position:fixed;inset:0;cursor:none}
+</style>
+<h1>Hardware test</h1><p>Works offline. Nothing is recorded or sent. Answer the questions in Terminal afterwards.</p>
+<h2>1. Keyboard</h2><p>Press every key once; each turns green. <b id="n"></b> Check the top row, fn and Touch ID by hand.</p><div id="kb"></div>
+<h2>2. Screen</h2><p>Click or press Space for the next colour, Esc to leave. Look for dots, lines, stains and uneven light.</p><button id="go">Start screen test</button>
+<h2>3. Speakers</h2><p>Each side should be clear, with no buzz or crackle.</p><button data-p="-1">Left</button><button data-p="1">Right</button><button data-p="0">Both</button>
+<h2>4. Trackpad</h2><p>Draw across the whole box, click in every corner, right-click, scroll with two fingers.</p><canvas id="c" width="1700" height="440"></canvas><p id="t"></p>
+<div id="s"></div>
+<script>
+const rows=["Escape:esc","Backquote:` Digit1:1 Digit2:2 Digit3:3 Digit4:4 Digit5:5 Digit6:6 Digit7:7 Digit8:8 Digit9:9 Digit0:0 Minus:- Equal:= Backspace:delete",
+"Tab:tab KeyQ:Q KeyW:W KeyE:E KeyR:R KeyT:T KeyY:Y KeyU:U KeyI:I KeyO:O KeyP:P BracketLeft:[ BracketRight:] Backslash:\\",
+"CapsLock:caps KeyA:A KeyS:S KeyD:D KeyF:F KeyG:G KeyH:H KeyJ:J KeyK:K KeyL:L Semicolon:; Quote:' Enter:return",
+"ShiftLeft:shift KeyZ:Z KeyX:X KeyC:C KeyV:V KeyB:B KeyN:N KeyM:M Comma:, Period:. Slash:/ ShiftRight:shift",
+"ControlLeft:ctrl AltLeft:option MetaLeft:cmd Space:space MetaRight:cmd AltRight:option ArrowLeft:← ArrowUp:↑ ArrowDown:↓ ArrowRight:→"];
+const $=i=>document.getElementById(i),K={};
+rows.forEach(r=>{const d=document.createElement("div");d.className="r";r.split(" ").forEach(x=>{const i=x.indexOf(":"),e=document.createElement("div");
+e.className="k";e.textContent=x.slice(i+1);K[x.slice(0,i)]=e;d.append(e)});$("kb").append(d)});
+const left=()=>{const n=Object.values(K).filter(e=>!e.classList.contains("on")).length;$("n").textContent=n?"Keys left: "+n+".":"All keys work."};left();
+const C=["#fff","#000","#f00","#0f0","#00f","#808080","linear-gradient(90deg,#000,#fff)"];let ci=-1;
+const show=()=>{if(ci<0||ci>=C.length){ci=-1;$("s").style.display="none";if(document.fullscreenElement)document.exitFullscreen()}else{$("s").style.display="block";$("s").style.background=C[ci]}};
+$("go").onclick=()=>{ci=0;show();document.documentElement.requestFullscreen?.().catch(()=>{})};
+$("s").onclick=()=>{ci++;show()};
+document.addEventListener("fullscreenchange",()=>{if(!document.fullscreenElement&&ci>=0){ci=-1;show()}});
+addEventListener("keydown",e=>{if(ci>=0){e.preventDefault();ci=e.code==="Escape"?-1:ci+1;show();return}
+if(!e.metaKey||e.code.startsWith("Meta"))e.preventDefault();K[e.code]?.classList.add("on");left()});
+addEventListener("keyup",e=>{if(ci<0){K[e.code]?.classList.add("on");left()}});
+let A;document.querySelectorAll("[data-p]").forEach(b=>b.onclick=()=>{A=A||new AudioContext();const o=A.createOscillator(),g=A.createGain(),p=A.createStereoPanner(),t=A.currentTime;
+p.pan.value=+b.dataset.p;g.gain.value=.25;o.frequency.setValueAtTime(120,t);o.frequency.exponentialRampToValueAtTime(4000,t+3);o.connect(g).connect(p).connect(A.destination);o.start();o.stop(t+3)});
+const c=$("c"),x=c.getContext("2d"),T={click:0,"right-click":0,scroll:0};const at=e=>{const r=c.getBoundingClientRect();return[(e.clientX-r.left)*c.width/r.width,(e.clientY-r.top)*c.height/r.height]};
+const say=()=>$("t").textContent=Object.entries(T).map(([k,v])=>k+": "+v).join("   ");say();
+c.onmousemove=e=>{x.fillStyle="#0a5cc2";x.beginPath();x.arc(...at(e),7,0,7);x.fill()};
+c.onclick=e=>{T.click++;x.fillStyle="#c2410c";x.beginPath();x.arc(...at(e),18,0,7);x.fill();say()};
+c.oncontextmenu=e=>{e.preventDefault();T["right-click"]++;say()};
+c.addEventListener("wheel",e=>{e.preventDefault();T.scroll++;say()},{passive:false});
+</script>
+HTML
+    if [ $LAPTOP = 1 ]; then
+      open "$TMP/hardware-test.html" 2>/dev/null
+      printf '\n  A test page has opened in the browser. Do each test, then answer here.\n' > /dev/tty
+      ask Keyboard "every key turned green, none sticks or repeats" 15
+      ask Screen "no dots, lines, stains or uneven light" 25
+      ask Speakers "left and right both clear" 10
+      ask Trackpad "draws everywhere, clicks in every corner, is flat (a raised trackpad means a swollen battery)" 20
+      open -a "Photo Booth" 2>/dev/null
+      ask "Camera and mic" "in Photo Booth, record a short video; picture and sound are clear" 10
+      ask "Touch ID" "lock with Ctrl-Cmd-Q, unlock with a finger (seller must have one registered)" 10
+      ask Hinge "opens smoothly and holds at any angle" 10
+    else
+      afplay /System/Library/Sounds/Glass.aiff 2>/dev/null
+      ask Speakers "you heard a clear chime" 5
+    fi
+    ask Ports "charger or a USB device works in every port, both ways up" 15
+    [ -n "$HSKIP" ] && info "Skipped by-hand tests: $HSKIP."
+    [ $HOK -gt 0 ] && ok "$HOK by-hand hardware test(s) passed."
+  fi
+fi
+
 # ---------- report ----------
-exec 1>&3 3>&-
+exec 1> "$TMP/report"
 [ $COND -lt 0 ] && COND=0
 SCORED=1; [ $HASB = 0 ] && [ -z "$S_W" ] && SCORED=0
 if [ $COND -ge 85 ]; then C="very good"; elif [ $COND -ge 70 ]; then C="good, normal wear"; elif [ $COND -ge 50 ]; then C="fair, negotiate"; else C="poor"; fi
@@ -420,6 +581,7 @@ printf '  %s\n\n  %s%s%s\n\n' "$RULE" "$B$VC" "$V" "$N"
 if [ -n "$S_USED" ]; then L=$((100-S_USED)); [ $L -lt 0 ] && L=0
   sum "SSD life left" "$(bar $L "$(level $L 60 20)")  $L%  $(calc %.1f "$S_W/1000") TB written"; fi
 [ -n "$MFG" ] && sum "Age" "$(yrs "$AGED"), made $(day "$MFG")"
+[ -z "$MFG" ] && [ -n "$AGED" ] && sum "Age" "at most $(yrs "$AGED") (build date not readable)"
 sum "First used" "$FIRST"
 [ -n "$E_LO" ] && sum "Estimated use" "$EST${USAGE:+, $USAGE for its age}"
 printf '\n  %s\n' "$RULE"
@@ -432,9 +594,46 @@ cat "$TMP/details"
 printf '\n  %s\n' "$RULE"
 list "STILL CHECK BY HAND" "Serial matches the case engraving and checkcoverage.apple.com.
 Seller erases the Mac in front of you, and it sets up over Wi-Fi with no lock or company screen.
-Screen, keys, ports, speakers, camera, hinge, liquid damage.
+Body, screws and ports show no dents, liquid marks or opening.$([ $HANDS = 0 ] && printf '\nKeyboard, screen, speakers, camera, ports: run again with --test-hardware.')
 " "☐" ""
-printf '\n  %sCondition is a rule-of-thumb score for battery and SSD only.%s\n\n' "$D0" "$N"
+printf '\n  %sCondition is a rule-of-thumb score: battery, SSD, and any by-hand tests you ran.%s\n\n' "$D0" "$N"
+exec 1>&3 3>&-
+cat "$TMP/report"
+
+# ---------- optional PDF ----------
+if [ -n "$SAVE" ]; then
+  sed $'s/\e\\[[0-9;]*m//g' "$TMP/report" > "$TMP/plain"
+  cat > "$TMP/pdf.js" <<'JS'
+// Runs in osascript (JavaScript for Automation), which every Mac has: text report in, PDF out.
+ObjC.import('AppKit');
+function run(a) {
+  const lines = $.NSString.stringWithContentsOfFileEncodingError(a[0], 4, null).js.split('\n');
+  const font = $.NSFont.fontWithNameSize('Menlo', 10), bold = $.NSFont.fontWithNameSize('Menlo-Bold', 10);
+  const rgb = (r, g, b) => $.NSColor.colorWithSRGBRedGreenBlueAlpha(r, g, b, 1);
+  const black = rgb(.1, .1, .1), green = rgb(.1, .5, .2), red = rgb(.8, .1, .1), amber = rgb(.7, .4, 0);
+  const v = $.NSTextView.alloc.initWithFrame($.NSMakeRect(0, 0, 640, 100));
+  v.setTextContainerInset($.NSMakeSize(24, 24)); v.setDrawsBackground(true); v.setBackgroundColor($.NSColor.whiteColor);
+  v.setString(lines.join('\n'));
+  let at = 0;
+  for (const l of lines) {
+    let c = black, f = font;
+    if (/✗|^  (STOP|POOR|RED FLAGS)/.test(l)) c = red; else if (/^    !|^  (ASK|WORN|NOT ENOUGH)/.test(l)) c = amber;
+    else if (/✓|^  (LOOKS GOOD|CHECKS PASSED)/.test(l)) c = green;
+    if (/^  (MAC-CHECK|LOOKS GOOD|STOP|ASK FIRST|POOR COND|WORN:|NOT ENOUGH)|^  [A-Z][A-Z -]+( \(.*)?$/.test(l)) f = bold;
+    const range = $.NSMakeRange(at, l.length); at += l.length + 1;
+    v.setFontRange(f, range); v.setTextColorRange(c, range);
+  }
+  v.layoutManager.ensureLayoutForTextContainer(v.textContainer);
+  const h = v.layoutManager.usedRectForTextContainer(v.textContainer).size.height + 48;
+  v.setFrame($.NSMakeRect(0, 0, 640, h));
+  if (!v.dataWithPDFInsideRect(v.bounds).writeToFileAtomically(a[1], true)) throw new Error('cannot write');
+}
+JS
+  OUT="$SAVE/mac-check-$(date +%Y%m%d-%H%M%S)"
+  if osascript -l JavaScript "$TMP/pdf.js" "$TMP/plain" "$OUT.pdf" >/dev/null 2>&1; then echo "  Saved $OUT.pdf"
+  elif cp "$TMP/plain" "$OUT.txt"; then echo "  PDF failed; saved text to $OUT.txt"; else echo "  Could not save the report." >&2; fi
+  echo
+fi
 }
 
 main "$@"

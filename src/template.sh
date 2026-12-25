@@ -1,14 +1,18 @@
 #!/bin/bash
 # mac-check: inspect a second-hand Mac before buying it. Read-only.
 # Built from src/ by build.sh; edit src/template.sh, not mac-check.sh.
-VERSION=1.1.0
+VERSION=2.0.0
 
 usage() { cat <<'X'
-mac-check: inspect a second-hand Mac before you buy it. Read-only.
+mac-check: inspect a second-hand Apple Silicon Mac before you buy it.
 
-  mac-check                    full report
-  mac-check --redact           hide serial numbers (for sharing)
+  mac-check                    full report, changes nothing
+  mac-check --test-hardware    also test keyboard, screen, speakers, camera, ports by hand
   mac-check --battery-test 5   also run a 5 minute load test (unplug the charger first)
+  mac-check --speed-test       also measure SSD speed (writes a 1 GB file, then deletes it)
+  mac-check --full             all three tests above
+  mac-check --save [folder]    also save the report as a PDF (default: Desktop)
+  mac-check --redact           hide serial numbers (for sharing)
   sudo mac-check               also ask Apple whether a company manages this Mac
   mac-check --version | --help
 X
@@ -19,9 +23,13 @@ main() {
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 unset DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH; unalias -a
 
-REDACT=0; TEST_MIN=0
+REDACT=0; TEST_MIN=0; HANDS=0; SPEED=0; SAVE=""
 while [ $# -gt 0 ]; do case "$1" in
   --redact) REDACT=1;;
+  --test-hardware) HANDS=1;;
+  --speed-test) SPEED=1;;
+  --full) HANDS=1; SPEED=1; [ "$TEST_MIN" = 0 ] && TEST_MIN=5;;
+  --save) SAVE=$HOME/Desktop; case "${2:-}" in ''|-*) ;; *) SAVE=$2; shift;; esac;;
   --battery-test) shift; TEST_MIN=${1:-10};;
   --version) echo "mac-check $VERSION"; exit 0;;
   -h|--help) usage; exit 0;;
@@ -29,9 +37,11 @@ while [ $# -gt 0 ]; do case "$1" in
 esac; shift; done
 case "$TEST_MIN" in ''|*[!0-9]*) echo "--battery-test needs whole minutes" >&2; exit 64;; esac
 
+[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || { echo "mac-check supports Apple Silicon Macs (M1 and later) only." >&2; exit 1; }
+[ -z "$SAVE" ] || { [ -d "$SAVE" ] && [ -w "$SAVE" ]; } || { echo "Cannot save to $SAVE" >&2; exit 1; }
 TMP=$(mktemp -d) || exit 1
-LOADPIDS=""
-cleanup() { [ -n "$LOADPIDS" ] && kill $LOADPIDS 2>/dev/null; rm -rf "$TMP"; }
+LOADPIDS=""; SPF=""
+cleanup() { [ -n "$LOADPIDS" ] && kill $LOADPIDS 2>/dev/null; [ -n "$SPF" ] && rm -f "$SPF"; rm -rf "$TMP"; }
 trap cleanup EXIT; trap 'exit 130' INT TERM
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then D0=$'\e[2m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'; else D0= R= G= Y= B= N=; fi
 
@@ -62,26 +72,25 @@ NOW=$(date +%s)
 
 # ---------- collect ----------
 ioreg -rn AppleSmartBattery -w0 > "$TMP/batt" 2>/dev/null
+ioreg -rn AppleSmartBattery -l -w0 > "$TMP/battl" 2>/dev/null
 ioreg -lw0 > "$TMP/io" 2>/dev/null
 system_profiler -json SPHardwareDataType > "$TMP/hw" 2>/dev/null
 system_profiler -json SPPowerDataType > "$TMP/pw" 2>/dev/null
 js() { sed -nE "s/^ *\"$2\" : \"?([^\"]*[^\",])\"?,?\$/\1/p" "$TMP/$1" | head -1; }
-bv() { grep -oE "\"$1\" ?= ?[0-9]+" "$TMP/batt" | head -1 | grep -oE '[0-9]+$'; }
+bv() { grep -oE "\"$1\" ?= ?[0-9]+" "$TMP/batt" "$TMP/battl" -h | head -1 | grep -oE '[0-9]+$'; } # some models keep keys in child nodes
 
-MODEL=$(js hw machine_model); NAME=$(js hw machine_name); CHIP=$(js hw chip_type); [ -z "$CHIP" ] && CHIP=$(js hw cpu_type)
+MODEL=$(js hw machine_model); NAME=$(js hw machine_name); CHIP=$(js hw chip_type)
 PART=$(js hw model_number); MEM=$(js hw physical_memory); SERIAL=$(js hw serial_number)
 UDID=$(js hw provisioning_UDID); ALOCK=$(js hw activation_lock_status)
-OSV=$(sw_vers -productVersion); OSMAJ=${OSV%%.*}
+OSV=$(sw_vers -productVersion)
 SER_IO=$(ioreg -rd1 -c IOPlatformExpertDevice | awk -F'"' '/"IOPlatformSerialNumber"/{print $4}')
 
 # ---------- can the readings be trusted? ----------
 [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" = 1 ] && red "Running inside a virtual machine: every reading here may be invented."
 if csrutil status 2>/dev/null | grep -q 'status: enabled'; then ok "System Integrity Protection on."
 else red "System Integrity Protection is off or customised: macOS may be modified to lie. Erase, reinstall, then re-run."; fi
-if [ "$OSMAJ" -ge 11 ]; then
-  if csrutil authenticated-root status 2>/dev/null | grep -qi enabled; then ok "Sealed system volume on (system tools are Apple's originals)."
-  else red "Sealed system volume is off: system tools may be patched."; fi
-fi
+if csrutil authenticated-root status 2>/dev/null | grep -qi enabled; then ok "Sealed system volume on (system tools are Apple's originals)."
+else red "Sealed system volume is off: system tools may be patched."; fi
 BA=$(nvram boot-args 2>/dev/null | cut -f2-); [ -n "$BA" ] && warn "Custom boot-args set: $BA"
 for t in /usr/sbin/ioreg /usr/sbin/system_profiler /usr/bin/csrutil; do
   codesign --verify -R='anchor apple' "$t" 2>/dev/null || red "$t is not signed by Apple."
@@ -89,7 +98,7 @@ done
 [ -n "$SER_IO" ] && [ -n "$SERIAL" ] && [ "$SER_IO" != "$SERIAL" ] && red "Serial number differs between two system sources."
 [ -z "$SERIAL" ] && red "No serial number: logic board may have been reworked."
 
-# ---------- factory record (Apple Silicon; stored outside the user-erasable volume) ----------
+# ---------- factory record (stored outside the user-erasable volume) ----------
 HWV=/System/Volumes/Hardware
 FD=$HWV/FactoryData/System/Library/Caches/com.apple.factorydata
 MFG=""; MFGSRC=""; ACT=""
@@ -118,13 +127,9 @@ if [ -d "$FD" ]; then
     else warn "Display ID differs from factory record: screen was probably replaced."; fi
   else info "Could not confirm whether display is original on this model."; fi
 fi
-if [ -z "$MFG" ] && [ ${#SERIAL} = 12 ]; then # pre-2021 serials encode the half-year of manufacture
-  YC=$(echo "$SERIAL" | cut -c4); IDX=$(awk -v c="$YC" 'BEGIN{print index("CDFGHJKLMNPQRSTVWXYZ",c)-1}')
-  if [ "$IDX" -ge 0 ]; then
-    YR=$((2010+IDX/2)); [ "$IDX" -le 3 ] && [ "$OSMAJ" -ge 12 ] && YR=$((YR+10))
-    MFG=$(date -juf %Y%m%d "$YR$([ $((IDX%2)) = 0 ] && echo 0401 || echo 1001)" +%s); MFGSRC="serial number, +/- 3 months"
-  fi
-fi
+# Fallback: volumes created at the factory. An erase keeps them, a DFU restore may not.
+if [ -z "$MFG" ]; then for f in "$HWV" /System/Volumes/iSCPreboot; do
+  MFG=$(birth "$f"); [ -n "$MFG" ] && { MFGSRC="factory volume timestamp, less certain"; break; }; done; fi
 U=$HWV/MobileActivation/ucrt/ucrt.pem
 if [ -f "$U" ]; then
   AD=$(sed 's/\(-----END CERTIFICATE-----\).*/\1/' "$U" | openssl x509 -noout -startdate 2>/dev/null | cut -d= -f2)
@@ -143,6 +148,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do "$TMP/s" > "$TMP/smart" 2>/dev/null && break; 
 sv() { sed -n "s/^$1=//p" "$TMP/smart"; }
 S_USED=$(sv used); S_W=$(sv written_gb); S_R=$(sv read_gb); S_H=$(sv power_on_hours); S_PC=$(sv power_cycles)
 S_US=$(sv unsafe_shutdowns); S_ERR=$(sv media_errors); S_CW=$(sv critical_warning); S_SP=$(sv spare)
+DSM=$(diskutil info disk0 2>/dev/null | sed -nE 's/^ *SMART Status: *//p')
 DISK=$(diskutil info disk0 2>/dev/null | sed -nE 's/^ *Disk Size: *([^(]*[^ (]).*/\1/p')
 
 # ---------- battery ----------
@@ -150,8 +156,10 @@ CYC=$(bv CycleCount); DES=$(bv DesignCapacity); RAW=$(bv AppleRawMaxCapacity); N
 VOLT=$(bv Voltage); BSER=$(sed -nE 's/^[ |]*"(Serial|BatterySerialNumber)" = "(.*)"/\2/p' "$TMP/batt" | head -1)
 UIH=$(js pw sppower_battery_health_maximum_capacity | tr -dc 0-9); BCOND=$(js pw sppower_battery_health)
 HASB=0; num "$CYC" && num "$DES" && [ "$DES" -gt 0 ] && HASB=1
+LOWCYC=0
 [ -z "$NOM" ] && NOM=$RAW
 HEALTH=""; [ $HASB = 1 ] && num "$NOM" && HEALTH=$((NOM*100/DES))
+HRAW=$HEALTH; [ $HASB = 1 ] && [ -z "$HEALTH" ] && num "$UIH" && HEALTH=$UIH  # fallback: figure shown by macOS
 # Older 17-char Apple part serials: site(3) year(1) week(2) weekday(1). Newer ones are random, so range-check.
 BMFG=""
 if echo "$BSER" | grep -qE '^[A-Z0-9]{3}[0-9](0[1-9]|[1-4][0-9]|5[0-3])[1-7][A-Z0-9]{10}$'; then
@@ -160,12 +168,61 @@ if echo "$BSER" | grep -qE '^[A-Z0-9]{3}[0-9](0[1-9]|[1-4][0-9]|5[0-3])[1-7][A-Z
   [ $BMFG -gt $NOW ] && BMFG=""
 fi
 
+# Running-time counters inside the battery's gauge chip. The unit is only certain when the two agree:
+# one temperature sample per 225 s, so 16 samples per operating hour.
+gv() { grep -oE "\"$1\" ?= ?[0-9]+" "$TMP/battl" | head -1 | grep -oE '[0-9]+$'; }
+G_HRS=$(gv TotalOperatingTime); G_SMP=$(gv TemperatureSamples); G_LQ=$(gv CycleCountLastQmax)
+G_CHIP=$(sed -nE 's/^[ |]*"DeviceName" = "(.*)"/\1/p' "$TMP/batt" | head -1)
+
+# ---------- company record cached by Setup Assistant (readable without sudo) ----------
+CC=/var/db/ConfigurationProfiles/Settings; ABM=""; ABMF=""
+for f in "$CC/.cloudConfigNoActivationRecord" "$CC/.cloudConfigRecordNotFound"; do [ -e "$f" ] && ABM=no && ABMF=$f; done
+for f in "$CC/.cloudConfigHasActivationRecord" "$CC/.cloudConfigRecordFound"; do [ -e "$f" ] && ABM=yes && ABMF=$f; done
+ABMD=""; [ -n "$ABMF" ] && ABMD=$(stat -f %m "$ABMF" 2>/dev/null)
+
+# ---------- kernel panics in saved logs ----------
+DR=/Library/Logs/DiagnosticReports; PANICS=""; PLAST=""
+if [ -r "$DR" ] && [ -x "$DR" ]; then
+  find "$DR" -type f -iname '*panic*' -exec stat -f %m {} + 2>/dev/null | sort -n > "$TMP/panics"
+  PANICS=$(($(wc -l < "$TMP/panics"))); PLAST=$(tail -1 "$TMP/panics")
+fi
+
+# ---------- built-in devices macOS can see ----------
+system_profiler -json SPCameraDataType SPAudioDataType SPBluetoothDataType SPThunderboltDataType > "$TMP/dev" 2>/dev/null
+case "$NAME" in MacBook*) LAPTOP=1;; *) LAPTOP=0;; esac
+aud() { awk -v k="coreaudio_device_$1" '/"_name"/{h=0} index($0,k){h=1} /device_type_builtin/&&h{print "yes"; exit}' "$TMP/dev"; }
+DEV_SPK=$(aud output); DEV_MIC=$(aud input)
+DEV_CAM=$(grep -qE '"spcamera_model-id" : "(FaceTime|MacBook|iMac|Built)' "$TMP/dev" && echo yes)
+DEV_WIFI=$(networksetup -listallhardwareports 2>/dev/null | grep -q 'Port: Wi-Fi' && echo yes)
+DEV_BT=$(grep -q '"controller_state"' "$TMP/dev" && echo yes)
+DEV_TID=$(bioutil -rs 2>/dev/null | grep -q 'functionality: 1' && echo yes)
+DEV_PAD=$(grep -q 'AppleMultitouchTrackpad' "$TMP/io" && echo yes)
+DEV_TB=$(($(grep '"receptacle_id_key"' "$TMP/dev" | sort -u | wc -l)))
+
 # ---------- age ----------
-AGED=""; [ -n "$MFG" ] && AGED=$(( (NOW-MFG)/86400 )); [ "${AGED:-1}" -lt 1 ] && AGED=1
+# Model release month: last-resort upper limit on age when no build date is readable.
+case "$MODEL" in
+  MacBookAir10,1|MacBookPro17,1|Macmini9,1) REL=202011;; iMac21,[12]) REL=202104;; MacBookPro18,*) REL=202110;;
+  Mac13,[12]) REL=202203;; Mac14,7) REL=202206;; Mac14,2) REL=202207;; Mac14,[3569]|Mac14,10|Mac14,12) REL=202301;;
+  Mac14,8|Mac14,1[345]) REL=202306;; Mac15,12|Mac15,13) REL=202403;; Mac15,14|Mac16,9|Mac16,12|Mac16,13) REL=202503;;
+  Mac15,*) REL=202310;; Mac16,*) REL=202411;; Mac17,2) REL=202510;; *) REL="";; esac
+AGED=""
+if [ -n "$MFG" ]; then AGED=$(( (NOW-MFG)/86400 ))
+elif [ -n "$REL" ]; then RELT=$(date -juf %Y%m%d%H%M%S "${REL}01000000" +%s); AGED=$(( (NOW-RELT)/86400 )); fi
+[ "${AGED:-1}" -lt 1 ] && AGED=1
 # Activation is re-issued after an erase, so only trust it as start of use when it is not recent.
-USED=$AGED; USESRC="since manufacture (upper bound)"
+USED=$AGED; USESRC="since manufacture (upper bound)"; [ -z "$MFG" ] && USESRC="since model release (upper bound)"
 if [ -n "$ACT" ] && [ $((NOW-ACT)) -gt 7776000 ]; then USED=$(( (NOW-ACT)/86400 )); USESRC="since activation on $(day "$ACT")"; fi
 yrs() { calc "%.1f years" "$1/365.25"; }
+CLOCK="" # battery running time in days, only when both counters agree
+GAP=0
+if num "$G_HRS" && num "$G_SMP" && [ "$G_HRS" -gt 0 ] && [ "$G_SMP" -ge 500 ]; then
+  GAP=$(( (G_SMP*100/16 - G_HRS*100) / G_HRS )); GAP=${GAP#-}; [ $GAP -le 5 ] && CLOCK=$((G_HRS/24))
+elif [ -n "$MFG" ]; then
+  # Only one counter: its unit is a guess, so use it only when it lands on the Mac's age.
+  ONE=""; if num "$G_HRS" && [ "$G_HRS" -gt 0 ]; then ONE=$((G_HRS/24)); elif num "$G_SMP" && [ "$G_SMP" -ge 500 ]; then ONE=$((G_SMP/384)); fi
+  if [ -n "$ONE" ]; then D=$((AGED-ONE)); [ ${D#-} -le 180 ] && CLOCK=$ONE; fi
+fi
 
 # ---------- usage estimate from SSD counters (these survive an erase) ----------
 # Assumed typical daily use, low to high: 1.5-5 active hours, 20-80 GB written, 1-3 power cycles.
@@ -202,7 +259,8 @@ row "macOS" "$OSV"
 
 head1 "AGE"
 if [ -n "$MFG" ]; then row "Manufactured" "$(day "$MFG")  ($MFGSRC)"; row "Age" "$(yrs "$AGED")"
-else row "Manufactured" "unknown; check serial at checkcoverage.apple.com"; fi
+elif [ -n "$AGED" ]; then row "Manufactured" "not readable; model released $(date -r "$RELT" '+%b %Y')"
+else row "Manufactured" "not readable; check serial at checkcoverage.apple.com"; fi
 [ -n "$BMFG" ] && row "Battery manufactured" "week of $(day $BMFG)  (from its serial, best guess)"
 [ -n "$ACT" ] && row "Latest activation on record" "$(day "$ACT")${ACTB:+  (macOS build $ACTB)}"
 [ -n "$SETUP" ] && row "Current macOS set up" "$(day "$SETUP")"
@@ -217,9 +275,10 @@ head1 "BATTERY"
 if [ $HASB = 1 ]; then
   row "Cycle count" "$CYC of 1000 rated"
   row "Health shown by macOS" "${UIH:-n/a}%, condition: ${BCOND:-n/a}"
-  row "Health from raw capacity" "${HEALTH:-n/a}%  ($NOM of $DES mAh)"
+  if [ -n "$HRAW" ]; then row "Health from raw capacity" "$HRAW%  ($NOM of $DES mAh)"; else row "Health from raw capacity" "not provided by this battery chip"; fi
   row "Full charge now" "${RAW:-n/a} mAh"
   row "Battery serial" "$(hide "$BSER")"
+  [ -n "$CLOCK" ] && row "Battery clock" "$(yrs "$CLOCK") running  (from the battery chip)"
   [ -n "$USED" ] && row "Average use" "$(calc %.1f "$CYC*7/$USED") cycles/week $USESRC"
 else row "Battery" "none found (desktop Mac?)"; fi
 
@@ -240,7 +299,16 @@ if [ -n "$S_W" ]; then
     fi
     row "Cannot be newer than" "$((S_H/24)) days (hours counter running nonstop)"
   fi
-else row "SMART" "not readable (older SATA drive, or access blocked)"; fi
+else row "Wear data" "not readable; basic status: ${DSM:-unknown}"; fi
+
+head1 "BUILT-IN DEVICES"
+MISSING=""
+dev() { row "$1" "$([ -n "$2" ] && echo found || echo "NOT FOUND")"; [ -z "$2" ] && MISSING="$MISSING${MISSING:+, }$1"; }
+dev "Wi-Fi" "$DEV_WIFI"; dev "Bluetooth" "$DEV_BT"; dev "Speakers" "$DEV_SPK"
+if [ $LAPTOP = 1 ]; then dev "Microphone" "$DEV_MIC"; dev "Camera" "$DEV_CAM"; dev "Trackpad" "$DEV_PAD"; dev "Touch ID" "$DEV_TID"; fi
+row "Thunderbolt / USB4 ports" "$DEV_TB"
+if [ -n "$MISSING" ]; then warn "Not detected: $MISSING. Broken, disconnected or switched off."
+else ok "All expected built-in devices detected (not proof that they work well)."; fi
 
 # ---------- analysis: SSD ----------
 if [ -n "$S_W" ]; then
@@ -250,10 +318,13 @@ if [ -n "$S_W" ]; then
   elif [ "$S_USED" -ge 40 ]; then warn "SSD ${S_USED}% worn."; lose 20
   elif [ "$S_USED" -ge 15 ]; then info "SSD ${S_USED}% worn: noticeable use, long life left."; lose 7
   else ok "SSD wear low (${S_USED}%)."; fi
-  [ -n "$AGED" ] && [ -n "$MFG" ] && [ "$S_H" -gt $((AGED*24+4392)) ] && red "SSD hours exceed the machine's age: build date or SMART data is false."
+  [ -n "$AGED" ] && [ "$S_H" -gt $((AGED*24+4392)) ] && red "SSD hours exceed the machine's age: build date or SMART data is false."
   if [ -n "$MFG" ] && [ "$AGED" -gt 365 ] && [ "$S_W" -lt 500 ]; then
     warn "SSD almost unused on a $(yrs "$AGED") old Mac: barely used, or SSD/logic board replaced. Ask."; fi
-else warn "No SSD data, so battery claims cannot be cross-checked."; fi
+else
+  case "$DSM" in Verified) info "SSD wear not readable. macOS reports basic SSD status as Verified.";;
+    Failing) red "macOS reports the SSD is failing. Do not buy."; lose 50;; esac
+  warn "No SSD data, so battery claims cannot be cross-checked."; fi
 
 # ---------- analysis: battery, including tampering ----------
 if [ $HASB = 1 ]; then
@@ -270,13 +341,29 @@ if [ $HASB = 1 ]; then
   [ "$H" -gt 112 ] && red "Capacity ${H}% of design is not credible: rewritten battery chip."
   [ "$CYC" -ge 300 ] && [ "$H" -ge 99 ] && red "$CYC cycles with ${H}% health is not credible: capacity was probably reset."
   [ "$CYC" -lt 60 ] && [ "$H" -lt 85 ] && red "Only $CYC cycles but ${H}% health: cycle count was probably reset."
-  if [ -n "$MFG" ] && [ -n "$BMFG" ]; then
-    D=$(( (BMFG-MFG)/86400 ))
-    if [ $D -gt 60 ]; then warn "Battery made about $((D/30)) months after the Mac: replaced. Ask for the Apple invoice."
-    elif [ $D -lt -400 ]; then warn "Battery made over a year before the Mac: possibly a transplanted pack."
-    else ok "Battery date fits Mac build date: consistent with original battery."; fi
-  else info "Battery serial carries no readable date: originality not confirmed."; fi
-  if [ -n "$S_W" ] && [ "$CYC" -lt 60 ] && { [ "$S_H" -gt 800 ] || [ "$S_W" -gt 20000 ]; }; then
+  # Is this the battery the Mac was built with? Compare its serial date and its internal clock with the Mac.
+  SER_D=""; CLK_D=""
+  if [ -n "$MFG" ]; then
+    [ -n "$BMFG" ] && SER_D=$(( (BMFG-MFG)/86400 ))
+    [ -n "$CLOCK" ] && CLK_D=$((AGED-CLOCK))
+  fi
+  if [ -n "$SER_D" ] && [ "$SER_D" -gt 60 ]; then warn "Battery made about $((SER_D/30)) months after the Mac: replaced. Ask for the Apple invoice."
+  elif [ -n "$CLK_D" ] && [ "$CLK_D" -gt 180 ]; then
+    warn "Battery clock shows only $(yrs "$CLOCK") of running on a $(yrs "$AGED") old Mac: battery replaced or its chip reset. Ask for the Apple invoice."
+  elif { [ -n "$SER_D" ] && [ "$SER_D" -lt -400 ]; } || { [ -n "$CLK_D" ] && [ "$CLK_D" -lt -400 ]; }; then
+    warn "Battery is over a year older than the Mac: possibly a transplanted pack."
+  elif [ -n "$CLK_D" ]; then ok "Battery clock ($(yrs "$CLOCK")) matches the Mac's age: consistent with original battery."
+  elif [ -n "$SER_D" ]; then ok "Battery date fits Mac build date: consistent with original battery."
+  elif [ -z "$MFG" ] && [ -n "$CLOCK" ]; then info "Battery has been running for $(yrs "$CLOCK"). The Mac is probably at least that old."
+  elif [ -n "$E_LO" ] && [ $((CYC*14)) -lt "$E_LO" ]; then LOWCYC=1  # last fallback: under a cycle per two weeks of SSD use
+    warn "Battery age not readable, and $CYC cycles is low for the use the SSD shows ($EST): battery replaced, count reset, or mostly plugged in."
+  elif [ -n "$E_LO" ]; then info "Battery age not readable, so originality not confirmed. Its cycle count is plausible for the use the SSD shows."
+  else info "Battery age not readable: originality not confirmed."; fi
+  if [ "$G_CHIP" = bq40z651 ] && [ "$GAP" -ge 20 ]; then
+    red "Two clocks inside the battery chip disagree by ${GAP}%: chip data was probably rewritten."; fi
+  if num "$G_LQ" && [ "$G_LQ" -gt "$CYC" ]; then
+    red "Battery was last calibrated at cycle $G_LQ but now claims $CYC cycles: cycle count was rolled back."; fi
+  if [ $LOWCYC = 0 ] && [ -n "$S_W" ] && [ "$CYC" -lt 60 ] && { [ "$S_H" -gt 800 ] || [ "$S_W" -gt 20000 ]; }; then
     warn "Only $CYC cycles, yet SSD shows heavy use ($S_H h, $((S_W/1000)) TB written): battery replaced, count reset, or always plugged in."; fi
   # Expected pack energy in Wh (Apple specs): catches a wrong or fake pack
   case "$MODEL" in
@@ -297,11 +384,21 @@ case "$ALOCK" in *enabled*) red "Activation Lock is ON. Seller must sign out of 
 ENR=$(profiles status -type enrollment 2>/dev/null)
 if echo "$ENR" | grep -qE ': Yes'; then red "Managed by a company or school (MDM). It can be locked remotely. Do not buy."
 else info "Not currently enrolled in company management."; fi
+case "$ABM" in
+  yes) red "Setup record says a company or school owns this Mac. It can lock itself after an erase. Do not buy.";;
+  no) info "Apple had no company record for this Mac${ABMD:+ when last checked on $(day "$ABMD")}. The erase test confirms it for today.";;
+esac
 if [ "$(id -u)" = 0 ]; then
   DEP=$(profiles show -type enrollment 2>&1)
   if echo "$DEP" | grep -qE 'ConfigurationURL|OrganizationName'; then red "Apple lists this Mac as owned by an organisation. Do not buy."
   else info "Apple enrollment lookup returned no organisation (needs internet to be meaningful)."; fi
-else info "Run with sudo + internet to also check Apple's company-ownership list."; fi
+else info "Run with sudo + internet to ask Apple again about company ownership."; fi
+
+# ---------- crash history ----------
+if [ -z "$PANICS" ]; then info "Crash logs not readable from this account (needs an admin user)."
+elif [ "$PANICS" -ge 3 ]; then warn "$PANICS kernel panic logs, latest $(day "$PLAST"): possible hardware fault. Run Apple Diagnostics."
+elif [ "$PANICS" -gt 0 ]; then info "$PANICS kernel panic log(s), latest $(day "$PLAST"). An occasional one is usually software."
+else ok "No kernel panics in saved logs (an erase clears these)."; fi
 
 # ---------- optional load test ----------
 if [ "$TEST_MIN" -gt 0 ] && [ $HASB = 1 ]; then
@@ -328,8 +425,62 @@ if [ "$TEST_MIN" -gt 0 ] && [ $HASB = 1 ]; then
   fi
 fi
 
+# ---------- optional SSD speed test ----------
+if [ $SPEED = 1 ]; then
+  head1 "SSD SPEED"
+  SPD=/private/tmp; FREE=$(df -m "$SPD" | awk 'NR==2{print $4}')
+  if ! num "$FREE" || [ "$FREE" -lt 5000 ]; then row "Not run" "needs 5 GB of free space"
+  else
+    printf '  Measuring SSD speed...\n' >&3
+    SPF=$(mktemp "$SPD/mac-check.XXXXXX")
+    mbs() { sed -nE 's/.*\(([0-9]+) bytes\/sec.*/\1/p' | awk '{printf "%d", $1/1000000}'; }
+    WR=$(dd if=/dev/zero of="$SPF" bs=16m count=64 oflag=direct 2>&1 | mbs)
+    RD=$(dd if="$SPF" of=/dev/null bs=16m iflag=direct 2>&1 | mbs); rm -f "$SPF"; SPF=""
+    if num "$WR" && num "$RD"; then
+      row "Write / read" "$WR / $RD MB/s  (1 GB, single stream)"
+      if [ "$WR" -lt 300 ] || [ "$RD" -lt 300 ]; then warn "SSD is unusually slow ($WR / $RD MB/s). Close other apps and repeat; if still slow, suspect a fault."
+      else ok "SSD speed normal in a quick test."; fi
+    else row "Result" "could not be measured"; fi
+  fi
+fi
+
+# ---------- optional by-hand hardware test ----------
+if [ $HANDS = 1 ]; then
+  head1 "TESTED BY HAND"
+  if ! { : < /dev/tty; } 2>/dev/null; then row "Not run" "needs an interactive Terminal"
+  else
+    ask() { # name, instruction, points lost on failure
+      local a; while :; do printf '\n  %s%s%s: %s\n  Works? [y]es / [n]o / [s]kip: ' "$B" "$1" "$N" "$2" > /dev/tty
+        read -r a < /dev/tty || a=s
+        case "$a" in [yY]*) row "$1" "OK"; HOK=$((HOK+1)); return;; [nN]*) row "$1" "FAILED"; warn "$1 failed the by-hand test."; lose "$3"; return;;
+          [sS]*) row "$1" "skipped"; HSKIP="$HSKIP${HSKIP:+, }$1"; return;; esac; done; }
+    HOK=0; HSKIP=""
+    cat > "$TMP/hardware-test.html" <<'HTML'
+@@HTML@@
+HTML
+    if [ $LAPTOP = 1 ]; then
+      open "$TMP/hardware-test.html" 2>/dev/null
+      printf '\n  A test page has opened in the browser. Do each test, then answer here.\n' > /dev/tty
+      ask Keyboard "every key turned green, none sticks or repeats" 15
+      ask Screen "no dots, lines, stains or uneven light" 25
+      ask Speakers "left and right both clear" 10
+      ask Trackpad "draws everywhere, clicks in every corner, is flat (a raised trackpad means a swollen battery)" 20
+      open -a "Photo Booth" 2>/dev/null
+      ask "Camera and mic" "in Photo Booth, record a short video; picture and sound are clear" 10
+      ask "Touch ID" "lock with Ctrl-Cmd-Q, unlock with a finger (seller must have one registered)" 10
+      ask Hinge "opens smoothly and holds at any angle" 10
+    else
+      afplay /System/Library/Sounds/Glass.aiff 2>/dev/null
+      ask Speakers "you heard a clear chime" 5
+    fi
+    ask Ports "charger or a USB device works in every port, both ways up" 15
+    [ -n "$HSKIP" ] && info "Skipped by-hand tests: $HSKIP."
+    [ $HOK -gt 0 ] && ok "$HOK by-hand hardware test(s) passed."
+  fi
+fi
+
 # ---------- report ----------
-exec 1>&3 3>&-
+exec 1> "$TMP/report"
 [ $COND -lt 0 ] && COND=0
 SCORED=1; [ $HASB = 0 ] && [ -z "$S_W" ] && SCORED=0
 if [ $COND -ge 85 ]; then C="very good"; elif [ $COND -ge 70 ]; then C="good, normal wear"; elif [ $COND -ge 50 ]; then C="fair, negotiate"; else C="poor"; fi
@@ -350,6 +501,7 @@ printf '  %s\n\n  %s%s%s\n\n' "$RULE" "$B$VC" "$V" "$N"
 if [ -n "$S_USED" ]; then L=$((100-S_USED)); [ $L -lt 0 ] && L=0
   sum "SSD life left" "$(bar $L "$(level $L 60 20)")  $L%  $(calc %.1f "$S_W/1000") TB written"; fi
 [ -n "$MFG" ] && sum "Age" "$(yrs "$AGED"), made $(day "$MFG")"
+[ -z "$MFG" ] && [ -n "$AGED" ] && sum "Age" "at most $(yrs "$AGED") (build date not readable)"
 sum "First used" "$FIRST"
 [ -n "$E_LO" ] && sum "Estimated use" "$EST${USAGE:+, $USAGE for its age}"
 printf '\n  %s\n' "$RULE"
@@ -362,9 +514,23 @@ cat "$TMP/details"
 printf '\n  %s\n' "$RULE"
 list "STILL CHECK BY HAND" "Serial matches the case engraving and checkcoverage.apple.com.
 Seller erases the Mac in front of you, and it sets up over Wi-Fi with no lock or company screen.
-Screen, keys, ports, speakers, camera, hinge, liquid damage.
+Body, screws and ports show no dents, liquid marks or opening.$([ $HANDS = 0 ] && printf '\nKeyboard, screen, speakers, camera, ports: run again with --test-hardware.')
 " "☐" ""
-printf '\n  %sCondition is a rule-of-thumb score for battery and SSD only.%s\n\n' "$D0" "$N"
+printf '\n  %sCondition is a rule-of-thumb score: battery, SSD, and any by-hand tests you ran.%s\n\n' "$D0" "$N"
+exec 1>&3 3>&-
+cat "$TMP/report"
+
+# ---------- optional PDF ----------
+if [ -n "$SAVE" ]; then
+  sed $'s/\e\\[[0-9;]*m//g' "$TMP/report" > "$TMP/plain"
+  cat > "$TMP/pdf.js" <<'JS'
+@@PDF@@
+JS
+  OUT="$SAVE/mac-check-$(date +%Y%m%d-%H%M%S)"
+  if osascript -l JavaScript "$TMP/pdf.js" "$TMP/plain" "$OUT.pdf" >/dev/null 2>&1; then echo "  Saved $OUT.pdf"
+  elif cp "$TMP/plain" "$OUT.txt"; then echo "  PDF failed; saved text to $OUT.txt"; else echo "  Could not save the report." >&2; fi
+  echo
+fi
 }
 
 main "$@"

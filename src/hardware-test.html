@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>mac-check hardware test</title>
+<style>
+body{font:15px -apple-system,sans-serif;margin:0 auto;padding:24px;max-width:900px;background:#fff;color:#111}
+h1{font-size:24px;margin:0}h2{font-size:17px;margin:28px 0 6px}p{margin:0 0 10px;color:#555}
+button{font:inherit;padding:8px 14px;margin:0 8px 8px 0;border:1px solid #888;border-radius:8px;background:#f4f4f4;color:#111}
+.r{display:flex;gap:5px;margin-bottom:5px}.k{flex:1;padding:11px 0;text-align:center;font-size:12px;border:1px solid #bbb;border-radius:6px}
+.k.on{background:#1a7f37;color:#fff;border-color:#1a7f37}canvas{border:1px solid #888;border-radius:8px;width:100%;height:220px;display:block}
+#s{display:none;position:fixed;inset:0;cursor:none}
+</style>
+<h1>Hardware test</h1><p>Works offline. Nothing is recorded or sent. Answer the questions in Terminal afterwards.</p>
+<h2>1. Keyboard</h2><p>Press every key once; each turns green. <b id="n"></b> Check the top row, fn and Touch ID by hand.</p><div id="kb"></div>
+<h2>2. Screen</h2><p>Click or press Space for the next colour, Esc to leave. Look for dots, lines, stains and uneven light.</p><button id="go">Start screen test</button>
+<h2>3. Speakers</h2><p>Each side should be clear, with no buzz or crackle.</p><button data-p="-1">Left</button><button data-p="1">Right</button><button data-p="0">Both</button>
+<h2>4. Trackpad</h2><p>Draw across the whole box, click in every corner, right-click, scroll with two fingers.</p><canvas id="c" width="1700" height="440"></canvas><p id="t"></p>
+<div id="s"></div>
+<script>
+const rows=["Escape:esc","Backquote:` Digit1:1 Digit2:2 Digit3:3 Digit4:4 Digit5:5 Digit6:6 Digit7:7 Digit8:8 Digit9:9 Digit0:0 Minus:- Equal:= Backspace:delete",
+"Tab:tab KeyQ:Q KeyW:W KeyE:E KeyR:R KeyT:T KeyY:Y KeyU:U KeyI:I KeyO:O KeyP:P BracketLeft:[ BracketRight:] Backslash:\\",
+"CapsLock:caps KeyA:A KeyS:S KeyD:D KeyF:F KeyG:G KeyH:H KeyJ:J KeyK:K KeyL:L Semicolon:; Quote:' Enter:return",
+"ShiftLeft:shift KeyZ:Z KeyX:X KeyC:C KeyV:V KeyB:B KeyN:N KeyM:M Comma:, Period:. Slash:/ ShiftRight:shift",
+"ControlLeft:ctrl AltLeft:option MetaLeft:cmd Space:space MetaRight:cmd AltRight:option ArrowLeft:← ArrowUp:↑ ArrowDown:↓ ArrowRight:→"];
+const $=i=>document.getElementById(i),K={};
+rows.forEach(r=>{const d=document.createElement("div");d.className="r";r.split(" ").forEach(x=>{const i=x.indexOf(":"),e=document.createElement("div");
+e.className="k";e.textContent=x.slice(i+1);K[x.slice(0,i)]=e;d.append(e)});$("kb").append(d)});
+const left=()=>{const n=Object.values(K).filter(e=>!e.classList.contains("on")).length;$("n").textContent=n?"Keys left: "+n+".":"All keys work."};left();
+const C=["#fff","#000","#f00","#0f0","#00f","#808080","linear-gradient(90deg,#000,#fff)"];let ci=-1;
+const show=()=>{if(ci<0||ci>=C.length){ci=-1;$("s").style.display="none";if(document.fullscreenElement)document.exitFullscreen()}else{$("s").style.display="block";$("s").style.background=C[ci]}};
+$("go").onclick=()=>{ci=0;show();document.documentElement.requestFullscreen?.().catch(()=>{})};
+$("s").onclick=()=>{ci++;show()};
+document.addEventListener("fullscreenchange",()=>{if(!document.fullscreenElement&&ci>=0){ci=-1;show()}});
+addEventListener("keydown",e=>{if(ci>=0){e.preventDefault();ci=e.code==="Escape"?-1:ci+1;show();return}
+if(!e.metaKey||e.code.startsWith("Meta"))e.preventDefault();K[e.code]?.classList.add("on");left()});
+addEventListener("keyup",e=>{if(ci<0){K[e.code]?.classList.add("on");left()}});
+let A;document.querySelectorAll("[data-p]").forEach(b=>b.onclick=()=>{A=A||new AudioContext();const o=A.createOscillator(),g=A.createGain(),p=A.createStereoPanner(),t=A.currentTime;
+p.pan.value=+b.dataset.p;g.gain.value=.25;o.frequency.setValueAtTime(120,t);o.frequency.exponentialRampToValueAtTime(4000,t+3);o.connect(g).connect(p).connect(A.destination);o.start();o.stop(t+3)});
+const c=$("c"),x=c.getContext("2d"),T={click:0,"right-click":0,scroll:0};const at=e=>{const r=c.getBoundingClientRect();return[(e.clientX-r.left)*c.width/r.width,(e.clientY-r.top)*c.height/r.height]};
+const say=()=>$("t").textContent=Object.entries(T).map(([k,v])=>k+": "+v).join("   ");say();
+c.onmousemove=e=>{x.fillStyle="#0a5cc2";x.beginPath();x.arc(...at(e),7,0,7);x.fill()};
+c.onclick=e=>{T.click++;x.fillStyle="#c2410c";x.beginPath();x.arc(...at(e),18,0,7);x.fill();say()};
+c.oncontextmenu=e=>{e.preventDefault();T["right-click"]++;say()};
+c.addEventListener("wheel",e=>{e.preventDefault();T.scroll++;say()},{passive:false});
+</script>

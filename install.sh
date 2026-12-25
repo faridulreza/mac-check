@@ -5,6 +5,7 @@ main() {
   set -eu
   local url="https://raw.githubusercontent.com/faridulreza/mac-check/main/mac-check.sh" dir tmp
   [ "$(uname -s)" = Darwin ] || { echo "mac-check only runs on macOS." >&2; exit 1; }
+  [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || { echo "mac-check supports Apple Silicon Macs (M1 and later) only." >&2; exit 1; }
   dir=${MAC_CHECK_DIR:-}
   if [ -z "$dir" ]; then if [ -w /usr/local/bin ]; then dir=/usr/local/bin; else dir=$HOME/.local/bin; fi; fi
   mkdir -p "$dir"
