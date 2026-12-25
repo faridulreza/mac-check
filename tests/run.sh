@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/.." || exit 1
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 # A healthy, untampered baseline. Each case overrides part of it.
-BASE='MODEL=Mac14,15; NAME="MacBook Air"; NRED=0; NWARN=0; REDS=; WARNS=; MFG=$((NOW-1000*86400)); BMFG=$((MFG-20*86400)); ACT=$((NOW-900*86400)); HASB=1; CYC=200; DES=5760; NOM=5300; RAW=5200; HEALTH=92; UIH=92; BCOND=Good; VOLT=12600; S_USED=3; S_W=20000; S_R=40000; S_H=1500; S_PC=500; S_US=5; S_ERR=0; S_CW=0; S_SP=100; ALOCK=activation_lock_disabled; G_CHIP=bq40z651; G_HRS=24400; G_SMP=390400; G_LQ=195; ABM=no; ABMD=$NOW; PANICS=0; LAPTOP=1; DEV_SPK=yes; DEV_MIC=yes; DEV_CAM=yes; DEV_WIFI=yes; DEV_BT=yes; DEV_TID=yes; DEV_PAD=yes; DEV_TB=2; DSM=Verified; HRAW=92;'
+BASE='MODEL=Mac14,15; NAME="MacBook Air"; NRED=0; NWARN=0; REDS=; WARNS=; MFG=$((NOW-1000*86400)); BMFG=$((MFG-20*86400)); ACT=$((NOW-900*86400)); HASB=1; CYC=200; DES=5760; NOM=5300; RAW=5200; HEALTH=92; UIH=92; BCOND=Good; VOLT=12600; S_USED=3; S_W=20000; S_R=40000; S_H=1500; S_PC=500; S_US=5; S_ERR=0; S_CW=0; S_SP=100; ALOCK=activation_lock_disabled; G_CHIP=bq40z651; G_HRS=24400; G_SMP=390400; G_LQ=195; ABM=no; ABMD=$NOW; PANICS=0; K_SCR="✓Original: matches the factory record"; K_SYS="✓Not modified"; LAPTOP=1; DEV_SPK=yes; DEV_MIC=yes; DEV_CAM=yes; DEV_WIFI=yes; DEV_BT=yes; DEV_TID=yes; DEV_PAD=yes; DEV_TB=2; DSM=Verified; HRAW=92;'
 t() { # name, overrides, expected text, [text that must be absent]
   awk -v ins="$BASE $2" '/^# ---------- age ----------/{print ins} {print}' mac-check.sh > "$T/$1.sh"
   bash "$T/$1.sh" --redact > "$T/$1.out" 2>"$T/$1.err"
@@ -54,5 +54,13 @@ t ssd-failing-basic 'S_W=; S_USED=; S_H=; DSM=Failing' 'reports the SSD is faili
 wait
 t device-missing 'DEV_CAM='                           'Not detected: Camera' &
 t desktop-devices 'LAPTOP=0; DEV_CAM=; DEV_TID=; DEV_PAD=; DEV_MIC=; HASB=0; HEALTH=' 'All expected built-in devices' 'Not detected' &
+wait
+t key-original   ''                                   'Battery ✓ Looks original: its clock' &
+t key-tampered   'NOM=5760; HEALTH=100; HRAW=100; UIH=100; CYC=377' 'Battery ✗ SUSPICIOUS' 'Looks original' &
+t key-replaced   'BMFG=$((MFG+400*86400))'            'Battery ! Replaced: made about 13 months' 'Looks original' &
+t key-low-cycles 'CYC=20; G_LQ=10; S_H=3000'          'Battery ! Questionable' 'Looks original' &
+t key-locked     'ABM=yes'                            'Locks ✗ LOCKED OR COMPANY-OWNED' &
+t key-unknown    'BMFG=; G_HRS=; G_SMP=; G_LQ=; ALOCK=' 'Battery ? Could not confirm' &
+t flags-first    'S_ERR=4'                            'Do not pay until explained. RED FLAGS ✗ SSD has 4 media errors' &
 wait
 [ ! -e "$T/failed" ]

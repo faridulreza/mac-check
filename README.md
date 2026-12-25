@@ -33,20 +33,11 @@ The installer uses `/usr/local/bin` if it is writable, otherwise `~/.local/bin`.
 Made-up readings for a Mac whose cycle count was reset:
 
 ```text
-  MAC-CHECK REPORT  25 Dec 2026, 12:53
+  MAC-CHECK REPORT  25 Dec 2026, 13:42
   MacBook Air, Apple M2, 8 GB memory, 251.0 GB storage
   ────────────────────────────────────────────────────────────────────────
 
   STOP: 2 red flags. Do not pay until explained.
-
-  Condition        ███████████████░░░░░  75/100  unverified, see red flags
-  Battery health   ████████████████░░░░  78%  14 cycles
-  SSD life left    ██████████████████░░  91%  96.4 TB written
-  Age              3.4 years, made 24 Jul 2023
-  First used       about Dec 2023, or earlier if it was erased then
-  Estimated use    1.7 to 3.4 years, typical for its age
-
-  ────────────────────────────────────────────────────────────────────────
 
   RED FLAGS
     ✗ macOS health (97%) and raw capacity (78%) disagree by 19 points:
@@ -58,6 +49,23 @@ Made-up readings for a Mac whose cycle count was reset:
       replacement.
     ! Only 14 cycles, yet SSD shows heavy use (3100 h, 96 TB written):
       battery replaced, count reset, or always plugged in.
+
+  ────────────────────────────────────────────────────────────────────────
+
+  KEY CHECKS
+  Battery          ✗ SUSPICIOUS: signs of tampering or a bad battery
+  Display          ✓ Original: matches the factory record
+  Locks            ✓ No iCloud lock or company management found
+  macOS            ✓ Not modified: readings come from genuine Apple tools
+
+  Condition        ███████████████░░░░░  75/100  unverified, see red flags
+  Battery health   ████████████████░░░░  78%  14 cycles
+  SSD life left    ██████████████████░░  91%  96.4 TB written
+  Age              3.4 years, made 24 Jul 2023
+  First used       about Dec 2023, or earlier if it was erased then
+  Estimated use    1.7 to 3.4 years, typical for its age
+
+  ────────────────────────────────────────────────────────────────────────
 ```
 
 The full report continues with the checks that passed and the raw numbers.

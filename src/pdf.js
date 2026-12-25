@@ -11,7 +11,7 @@ function run(a) {
   let at = 0;
   for (const l of lines) {
     let c = black, f = font;
-    if (/✗|^  (STOP|POOR|RED FLAGS)/.test(l)) c = red; else if (/^    !|^  (ASK|WORN|NOT ENOUGH)/.test(l)) c = amber;
+    if (/✗|^  (STOP|POOR|RED FLAGS)/.test(l)) c = red; else if (/^    !|^  (Battery|Display|Locks|macOS) +!|^  (ASK|WORN|NOT ENOUGH)/.test(l)) c = amber;
     else if (/✓|^  (LOOKS GOOD|CHECKS PASSED)/.test(l)) c = green;
     if (/^  (MAC-CHECK|LOOKS GOOD|STOP|ASK FIRST|POOR COND|WORN:|NOT ENOUGH)|^  [A-Z][A-Z -]+( \(.*)?$/.test(l)) f = bold;
     const range = $.NSMakeRange(at, l.length); at += l.length + 1;

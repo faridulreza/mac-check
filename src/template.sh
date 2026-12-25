@@ -1,7 +1,7 @@
 #!/bin/bash
 # mac-check: inspect a second-hand Mac before buying it. Read-only.
 # Built from src/ by build.sh; edit src/template.sh, not mac-check.sh.
-VERSION=2.0.0
+VERSION=2.1.0
 
 usage() { cat <<'X'
 mac-check: inspect a second-hand Apple Silicon Mac before you buy it.
@@ -43,9 +43,9 @@ TMP=$(mktemp -d) || exit 1
 LOADPIDS=""; SPF=""
 cleanup() { [ -n "$LOADPIDS" ] && kill $LOADPIDS 2>/dev/null; [ -n "$SPF" ] && rm -f "$SPF"; rm -rf "$TMP"; }
 trap cleanup EXIT; trap 'exit 130' INT TERM
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then D0=$'\e[2m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'; else D0= R= G= Y= B= N=; fi
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then D0=$'\e[2m' INV=$'\e[7m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'; else D0= INV= R= G= Y= B= N=; fi
 
-COND=100; NRED=0; NWARN=0; REDS=""; WARNS=""; INFOS=""; OKS=""
+COND=100; NRED=0; NWARN=0; K_BAT=""; K_SCR=""; K_SYS=""; K_LOCK=""; BATSUS=0; REDS=""; WARNS=""; INFOS=""; OKS=""
 RULE="────────────────────────────────────────────────────────────────────────"
 head1() { printf '\n  %s%s%s\n' "$B" "$1" "$N"; }
 row()   { printf '    %-26s %s\n' "$1" "$2"; }
@@ -98,10 +98,14 @@ done
 [ -n "$SER_IO" ] && [ -n "$SERIAL" ] && [ "$SER_IO" != "$SERIAL" ] && red "Serial number differs between two system sources."
 [ -z "$SERIAL" ] && red "No serial number: logic board may have been reworked."
 
+if [ $NRED -gt 0 ]; then K_SYS="✗Possibly modified: readings may be false"
+elif [ $NWARN -gt 0 ]; then K_SYS="!Custom startup settings: ask why"
+else K_SYS="✓Not modified: readings come from genuine Apple tools"; fi
+
 # ---------- factory record (stored outside the user-erasable volume) ----------
 HWV=/System/Volumes/Hardware
 FD=$HWV/FactoryData/System/Library/Caches/com.apple.factorydata
-MFG=""; MFGSRC=""; ACT=""
+MFG=""; MFGSRC=""; ACT=""; K_SCR="?Could not confirm if original"
 utc() { # newest non-future certificate date in a DER file, as epoch
   openssl asn1parse -inform der -in "$1" 2>/dev/null | awk -F: '/UTCTIME/{print $NF}' | while read -r d; do
     date -juf %y%m%d%H%M%SZ "$d" +%s 2>/dev/null; done | awk -v n="$NOW" '$1<=n && $1>m{m=$1} END{if(m)print m}'; }
@@ -123,8 +127,8 @@ if [ -d "$FD" ]; then
   LIVEP=$(sed -nE 's/.*"raw-panel-serial-number" = <"([^+"]+).*/\1/p' "$TMP/io" | head -1)
   FACTP=$(ls "$FD" | sed -n 's/^dCfg-//p')
   if [ -n "$LIVEP" ] && [ -n "$FACTP" ]; then
-    if echo "$FACTP" | grep -qxF "$LIVEP"; then ok "Display is the one fitted at the factory."
-    else warn "Display ID differs from factory record: screen was probably replaced."; fi
+    if echo "$FACTP" | grep -qxF "$LIVEP"; then ok "Display is the one fitted at the factory."; K_SCR="✓Original: matches the factory record"
+    else warn "Display ID differs from factory record: screen was probably replaced."; K_SCR="!Probably replaced: does not match the factory record"; fi
   else info "Could not confirm whether display is original on this model."; fi
 fi
 # Fallback: volumes created at the factory. An erase keeps them, a DFU restore may not.
@@ -335,7 +339,7 @@ if [ $HASB = 1 ]; then
   if [ "$CYC" -ge 1000 ]; then warn "Cycle count past rated life."; lose 15; elif [ "$CYC" -ge 600 ]; then lose 8; fi
   [ "$CYC" -ge 60 ] && [ "$CYC" -le 700 ] && [ "$H" -lt $((97-CYC/50)) ] && info "Battery aging faster than Apple's rating (80% at 1000 cycles): $((100-H))% lost in $CYC cycles. Heat or age, common."
   case "$BCOND" in *[Ss]ervice*|*[Rr]eplace*|*[Pp]oor*|*[Ff]air*) warn "macOS asks for battery service."; lose 10;; esac
-  T0=$((NRED+NWARN))
+  T0=$((NRED+NWARN)); RED0=$NRED; K_BAT="?Could not confirm if original"
   if num "$UIH" && [ -n "$HEALTH" ]; then D=$((UIH-HEALTH)); [ "$HEALTH" -gt 100 ] && D=$((UIH-100)); D=${D#-}
     [ "$D" -gt 7 ] && red "macOS health (${UIH}%) and raw capacity (${HEALTH}%) disagree by $D points: tampered or uncalibrated battery."; fi
   [ "$H" -gt 112 ] && red "Capacity ${H}% of design is not credible: rewritten battery chip."
@@ -347,13 +351,16 @@ if [ $HASB = 1 ]; then
     [ -n "$BMFG" ] && SER_D=$(( (BMFG-MFG)/86400 ))
     [ -n "$CLOCK" ] && CLK_D=$((AGED-CLOCK))
   fi
-  if [ -n "$SER_D" ] && [ "$SER_D" -gt 60 ]; then warn "Battery made about $((SER_D/30)) months after the Mac: replaced. Ask for the Apple invoice."
+  if [ -n "$SER_D" ] && [ "$SER_D" -gt 60 ]; then warn "Battery made about $((SER_D/30)) months after the Mac: replaced. Ask for the Apple invoice."; K_BAT="!Replaced: made about $((SER_D/30)) months after the Mac"
   elif [ -n "$CLK_D" ] && [ "$CLK_D" -gt 180 ]; then
     warn "Battery clock shows only $(yrs "$CLOCK") of running on a $(yrs "$AGED") old Mac: battery replaced or its chip reset. Ask for the Apple invoice."
+    K_BAT="!Replaced or reset: its clock shows only $(yrs "$CLOCK")"
   elif { [ -n "$SER_D" ] && [ "$SER_D" -lt -400 ]; } || { [ -n "$CLK_D" ] && [ "$CLK_D" -lt -400 ]; }; then
-    warn "Battery is over a year older than the Mac: possibly a transplanted pack."
+    warn "Battery is over a year older than the Mac: possibly a transplanted pack."; K_BAT="!Possibly from another Mac: over a year older than this one"
   elif [ -n "$CLK_D" ]; then ok "Battery clock ($(yrs "$CLOCK")) matches the Mac's age: consistent with original battery."
+    K_BAT="✓Looks original: its clock ($(yrs "$CLOCK")) matches the Mac's age"
   elif [ -n "$SER_D" ]; then ok "Battery date fits Mac build date: consistent with original battery."
+    K_BAT="✓Looks original: made around the same time as the Mac"
   elif [ -z "$MFG" ] && [ -n "$CLOCK" ]; then info "Battery has been running for $(yrs "$CLOCK"). The Mac is probably at least that old."
   elif [ -n "$E_LO" ] && [ $((CYC*14)) -lt "$E_LO" ]; then LOWCYC=1  # last fallback: under a cycle per two weeks of SSD use
     warn "Battery age not readable, and $CYC cycles is low for the use the SSD shows ($EST): battery replaced, count reset, or mostly plugged in."
@@ -375,10 +382,13 @@ if [ $HASB = 1 ]; then
     if [ "$P" -lt 88 ] || [ "$P" -gt 112 ]; then red "Battery design capacity does not match this model (${P}% of Apple spec): wrong or fake pack."
     else ok "Battery design capacity matches Apple spec for this model."; fi
   fi
+  if [ $NRED -gt $RED0 ]; then BATSUS=1
+  elif [ $((NRED+NWARN)) -gt $T0 ]; then case "$K_BAT" in !*) ;; *) K_BAT="!Questionable: cycle count does not fit the SSD's use";; esac; fi
   [ $((NRED+NWARN)) = $T0 ] && ok "No sign of battery tampering in cross-checks."
 fi
 
 # ---------- ownership locks ----------
+RED0=$NRED
 case "$ALOCK" in *enabled*) red "Activation Lock is ON. Seller must sign out of iCloud and erase before you pay.";;
   *disabled*) ok "Activation Lock off.";; *) warn "Activation Lock state unknown: check System Settings.";; esac
 ENR=$(profiles status -type enrollment 2>/dev/null)
@@ -393,6 +403,9 @@ if [ "$(id -u)" = 0 ]; then
   if echo "$DEP" | grep -qE 'ConfigurationURL|OrganizationName'; then red "Apple lists this Mac as owned by an organisation. Do not buy."
   else info "Apple enrollment lookup returned no organisation (needs internet to be meaningful)."; fi
 else info "Run with sudo + internet to ask Apple again about company ownership."; fi
+
+if [ $NRED -gt $RED0 ]; then K_LOCK="✗LOCKED OR COMPANY-OWNED: do not buy as is"
+else case "$ALOCK" in *disabled*) K_LOCK="✓No iCloud lock or company management found";; *) K_LOCK="?iCloud lock could not be checked";; esac; fi
 
 # ---------- crash history ----------
 if [ -z "$PANICS" ]; then info "Crash logs not readable from this account (needs an admin user)."
@@ -419,7 +432,7 @@ if [ "$TEST_MIN" -gt 0 ] && [ $HASB = 1 ]; then
     kill $LOADPIDS 2>/dev/null; wait $LOADPIDS 2>/dev/null; LOADPIDS=""
     USEDM=$((C0-T_C)); row "Used" "$USEDM mAh, $((P0-PV)) percentage points, lowest $MINV mV/cell"
     [ "$TEST_MIN" -gt 1 ] && [ $((C1-T_C)) -gt 0 ] && row "Full charge at this load" "about $(calc %.1f "$RAW/(($C1-$T_C)*60/($TEST_MIN-1))") hours"
-    if [ $JUMP = 1 ] || [ $LOWV = 1 ]; then red "Charge fell suddenly or voltage sagged under load: real capacity is lower than claimed."; lose 20
+    if [ $JUMP = 1 ] || [ $LOWV = 1 ]; then red "Charge fell suddenly or voltage sagged under load: real capacity is lower than claimed."; lose 20; BATSUS=1
     elif [ "$P0" -gt 80 ]; then info "Load test: voltage held, but it started at ${P0}%, where weak batteries still look fine. Repeat at 30-60%."
     else ok "Load test: smooth discharge, voltage held."; fi
   fi
@@ -492,10 +505,22 @@ elif [ $SCORED = 0 ];   then VC=$Y; V="NOT ENOUGH DATA to judge this Mac."
 elif [ $COND -lt 50 ];  then VC=$R; V="POOR CONDITION: readings agree, but it is heavily worn."
 elif [ $COND -lt 70 ];  then VC=$Y; V="WORN: readings agree. Negotiate the price."
 else VC=$G; V="LOOKS GOOD: readings agree, no sign of tampering."; fi
+[ $BATSUS = 1 ] && K_BAT="✗SUSPICIOUS: signs of tampering or a bad battery"
+key() { # label, mark + text
+  [ -z "$2" ] && return; local c=""; case "$2" in ✓*) c=$G;; !*) c=$Y;; ✗*) c=$B$R;; esac
+  local m; for m in ✓ ! ✗ "?"; do case "$2" in "$m"*) sum "$1" "$c$m ${2#"$m"}$N";; esac; done; }
 sum() { printf '  %-16s %s\n' "$1" "$2"; }
 printf '\n  %sMAC-CHECK REPORT%s  %s%s%s\n' "$B" "$N" "$D0" "$(date '+%d %b %Y, %H:%M')" "$N"
 printf '  %s\n' "$NAME, $CHIP, $MEM memory, ${DISK:-unknown} storage"
-printf '  %s\n\n  %s%s%s\n\n' "$RULE" "$B$VC" "$V" "$N"
+printf '  %s\n\n  %s%s%s\n\n' "$RULE" "$([ $NRED -gt 0 ] && echo "$INV")$B$VC" "$V" "$N"
+# Anything suspicious comes straight after the verdict.
+if [ $((NRED+NWARN)) -gt 0 ]; then
+  { list "RED FLAGS" "$REDS" "✗" "$R"; list "ASK THE SELLER" "$WARNS" "!" "$Y"; } | sed 1d
+  printf '\n  %s\n\n' "$RULE"
+fi
+printf '  %sKEY CHECKS%s\n' "$B" "$N"
+key "Battery" "$K_BAT"; key "Display" "$K_SCR"; key "Locks" "$K_LOCK"; key "macOS" "$K_SYS"
+echo
 [ $SCORED = 1 ] && sum "Condition" "$(bar $COND "$(if [ $NRED -gt 0 ]; then echo "$R"; else level $COND 70 50; fi)")  $COND/100  $C"
 [ -n "$HEALTH" ] && sum "Battery health" "$(bar "$HEALTH" "$(level "$HEALTH" 87 80)")  $HEALTH%  $CYC cycles"
 if [ -n "$S_USED" ]; then L=$((100-S_USED)); [ $L -lt 0 ] && L=0
@@ -505,8 +530,6 @@ if [ -n "$S_USED" ]; then L=$((100-S_USED)); [ $L -lt 0 ] && L=0
 sum "First used" "$FIRST"
 [ -n "$E_LO" ] && sum "Estimated use" "$EST${USAGE:+, $USAGE for its age}"
 printf '\n  %s\n' "$RULE"
-list "RED FLAGS" "$REDS" "✗" "$R"
-list "ASK THE SELLER" "$WARNS" "!" "$Y"
 list "GOOD TO KNOW" "$INFOS" "•" ""
 list "CHECKS PASSED" "$OKS" "✓" "$G"
 printf '\n  %s\n' "$RULE"
