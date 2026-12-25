@@ -1,7 +1,7 @@
 #!/bin/bash
 # mac-check: inspect a second-hand Mac before buying it. Read-only.
 # Built from src/ by build.sh; edit src/template.sh, not mac-check.sh.
-VERSION=1.0.0
+VERSION=1.1.0
 
 usage() { cat <<'X'
 mac-check: inspect a second-hand Mac before you buy it. Read-only.
@@ -237,6 +237,27 @@ USED=$AGED; USESRC="since manufacture (upper bound)"
 if [ -n "$ACT" ] && [ $((NOW-ACT)) -gt 7776000 ]; then USED=$(( (NOW-ACT)/86400 )); USESRC="since activation on $(day "$ACT")"; fi
 yrs() { calc "%.1f years" "$1/365.25"; }
 
+# ---------- usage estimate from SSD counters (these survive an erase) ----------
+# Assumed typical daily use, low to high: 1.5-5 active hours, 20-80 GB written, 1-3 power cycles.
+# These rates are rough assumptions, so take the median of the three and report a range.
+med() { printf '%s\n' "$@" | sort -n | sed -n 2p; }
+E_LO=""; E_HI=""; USAGE=""; REUSED=0
+if num "$S_H" && num "$S_W" && num "$S_PC"; then
+  E_LO=$(med $((S_H/5)) $((S_W/80)) $((S_PC/3))); E_HI=$(med $((S_H*2/3)) $((S_W/20)) "$S_PC")
+  if [ -n "$USED" ]; then
+    # More use than fits since the recorded activation, on an older Mac: it was used before that.
+    [ "$USED" -lt $((AGED-180)) ] && [ "$E_LO" -gt $((USED*5/4)) ] && REUSED=1
+    if [ $REUSED = 1 ]; then USED=$AGED; USESRC="since manufacture (upper bound)"; fi
+    MID=$(( (E_LO+E_HI)/2 ))
+    if [ $((MID*2)) -lt "$USED" ]; then USAGE="light"; elif [ $((MID*2)) -gt $((USED*4)) ]; then USAGE="heavy"; else USAGE="typical"; fi
+    if [ -n "$MFG" ]; then # cannot have been used for longer than it has existed
+      [ "$E_HI" -gt "$AGED" ] && E_HI=$AGED; [ "$E_LO" -gt "$AGED" ] && E_LO=$AGED; fi
+  fi
+  if [ "$E_HI" -lt 60 ]; then EST="under 2 months"
+  elif [ $((E_HI-E_LO)) -lt 60 ]; then EST="about $(yrs "$E_HI")"
+  else EST="$(calc %.1f "$E_LO/365.25") to $(yrs "$E_HI")"; fi
+fi
+
 # Details are buffered so the summary can be printed first.
 exec 3>&1 > "$TMP/details"
 head1 "MACHINE"
@@ -257,6 +278,10 @@ else row "Manufactured" "unknown; check serial at checkcoverage.apple.com"; fi
 [ -n "$SETUP" ] && row "Current macOS set up" "$(day "$SETUP")"
 if [ -n "$ACT" ] && [ $((NOW-ACT)) -gt 7776000 ]; then FIRST="about $(date -r "$ACT" '+%b %Y'), or earlier if it was erased then"
 else FIRST="unknown: recently erased or no activation record"; fi
+if [ $REUSED = 1 ]; then
+  FIRST="before $(date -r "$ACT" '+%b %Y'); SSD shows earlier use"
+  warn "SSD shows more use than fits since the $(day "$ACT") activation: the Mac was probably used and erased before then. Ask about earlier owners."
+fi
 
 head1 "BATTERY"
 if [ $HASB = 1 ]; then
@@ -276,6 +301,15 @@ if [ -n "$S_W" ]; then
   row "Powered-on hours" "$S_H  (active time only; real use is higher)"
   row "Power cycles / unsafe" "$S_PC / $S_US"
   row "Media errors" "$S_ERR"
+  if [ -n "$E_LO" ]; then
+    head1 "USAGE ESTIMATE (from SSD counters)"
+    row "Amount of use" "$EST at a typical pace"
+    if [ -n "$USED" ]; then
+      row "Active use per day" "$(calc %.1f "$S_H/$USED") hours $USESRC"
+      row "Intensity" "$USAGE for its age"
+    fi
+    row "Cannot be newer than" "$((S_H/24)) days (hours counter running nonstop)"
+  fi
 else row "SMART" "not readable (older SATA drive, or access blocked)"; fi
 
 # ---------- analysis: SSD ----------
@@ -387,6 +421,7 @@ if [ -n "$S_USED" ]; then L=$((100-S_USED)); [ $L -lt 0 ] && L=0
   sum "SSD life left" "$(bar $L "$(level $L 60 20)")  $L%  $(calc %.1f "$S_W/1000") TB written"; fi
 [ -n "$MFG" ] && sum "Age" "$(yrs "$AGED"), made $(day "$MFG")"
 sum "First used" "$FIRST"
+[ -n "$E_LO" ] && sum "Estimated use" "$EST${USAGE:+, $USAGE for its age}"
 printf '\n  %s\n' "$RULE"
 list "RED FLAGS" "$REDS" "✗" "$R"
 list "ASK THE SELLER" "$WARNS" "!" "$Y"

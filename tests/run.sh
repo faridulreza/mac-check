@@ -24,4 +24,11 @@ t no-ssd-data    'S_W=; S_USED='                      'cannot be cross-checked' 
 t desktop        'HASB=0; HEALTH='                    'none found (desktop Mac?)' 'Battery health' &
 t locked         'ALOCK=activation_lock_enabled'      'Activation Lock is ON' &
 wait
+t usage-typical  ''                                   'typical for its age' 'earlier owners' &
+t usage-light    'S_H=150; S_W=2000; S_PC=100'        'light for its age' &
+t usage-heavy    'S_H=9000; S_W=200000; S_PC=5000'    'heavy for its age' &
+t used-before    'ACT=$((NOW-120*86400)); S_H=4000; S_W=60000; S_PC=1500' 'Ask about earlier owners' &
+t just-erased    'ACT=$((NOW-86400))'                 'typical for its age' 'earlier owners' &
+t no-age-known   'MFG=; ACT='                         'at a typical pace' 'for its age' &
+wait
 [ ! -e "$T/failed" ]

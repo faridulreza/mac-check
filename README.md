@@ -44,6 +44,7 @@ Made-up readings for a Mac whose cycle count was reset:
   SSD life left    ██████████████████░░  91%  96.4 TB written
   Age              3.4 years, made 24 Jul 2023
   First used       about Dec 2023, or earlier if it was erased then
+  Estimated use    1.7 to 3.4 years, typical for its age
 
   ────────────────────────────────────────────────────────────────────────
 
@@ -85,6 +86,7 @@ To use options without installing: `curl -fsSL <mac-check.sh URL> | bash -s -- -
 | Replaced screen | Display ID differs from the factory record |
 | Lying about age | Date inside the Apple factory certificate stored on the Mac |
 | Worn or failing SSD | SMART wear, media errors, power-on hours |
+| Hidden earlier use | SSD counters survive an erase, and show more use than fits since activation |
 | Modified macOS | System Integrity Protection, sealed system volume, tool signatures |
 | Locked or company-owned Mac | Activation Lock and device management status |
 
@@ -92,6 +94,8 @@ To use options without installing: `curl -fsSL <mac-check.sh URL> | bash -s -- -
 
 - **It gives evidence, not proof.** The factory certificate's date is read, but its signature is not verified. A skilled attacker could defeat these checks.
 - **Purchase date is an estimate** based on activation. After a recent erase you only get the manufacture date. Check the serial at [checkcoverage.apple.com](https://checkcoverage.apple.com).
+- **Usage estimate is rough.** It assumes 1.5-5 active hours, 20-80 GB written and 1-3 power cycles a day, takes the median, and reports a range. A Mac used for video editing, or one short on memory, will look older than it is.
+- **SSD counters can start over** if the storage or logic board is replaced. That is hard on MacBooks, but Mac mini (M4), Mac Studio and Mac Pro have removable modules.
 - **Tested on one Mac so far:** a 15" MacBook Air M2 on macOS 27.3. Intel Macs get fewer checks, and some have no readable SSD data.
 - **Apple SSDs under-report hours.** They appear to count active time only.
 - **The condition score is a rule of thumb** for battery and SSD. It is not an Apple standard.
