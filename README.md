@@ -1,0 +1,118 @@
+# mac-check
+
+Inspect a second-hand Mac before you buy it. One command shows how old it is, how hard it has been used, and whether the battery numbers look tampered with.
+
+Read-only. Nothing to install on the seller's Mac, no `sudo` needed, takes a few seconds.
+
+## Quick start
+
+Run it without installing:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/faridulreza/mac-check/main/mac-check.sh | bash
+```
+
+Install it as a `mac-check` command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/faridulreza/mac-check/main/install.sh | bash
+```
+
+Or with `wget` (macOS does not include it by default):
+
+```sh
+wget -qO- https://raw.githubusercontent.com/faridulreza/mac-check/main/install.sh | bash
+```
+
+The installer uses `/usr/local/bin` if it is writable, otherwise `~/.local/bin`. Set `MAC_CHECK_DIR` to choose another folder. To uninstall, delete the `mac-check` file.
+
+**No internet at the meet-up?** Put `mac-check.sh` on a USB stick and run `bash mac-check.sh`.
+
+## Example
+
+Made-up readings for a Mac whose cycle count was reset:
+
+```text
+  MAC-CHECK REPORT  25 Dec 2026, 12:53
+  MacBook Air, Apple M2, 8 GB memory, 251.0 GB storage
+  ────────────────────────────────────────────────────────────────────────
+
+  STOP: 2 red flags. Do not pay until explained.
+
+  Condition        ███████████████░░░░░  75/100  unverified, see red flags
+  Battery health   ████████████████░░░░  78%  14 cycles
+  SSD life left    ██████████████████░░  91%  96.4 TB written
+  Age              3.4 years, made 24 Jul 2023
+  First used       about Dec 2023, or earlier if it was erased then
+
+  ────────────────────────────────────────────────────────────────────────
+
+  RED FLAGS
+    ✗ macOS health (97%) and raw capacity (78%) disagree by 19 points:
+      tampered or uncalibrated battery.
+    ✗ Only 14 cycles but 78% health: cycle count was probably reset.
+
+  ASK THE SELLER
+    ! Battery at 78%: below Apple's 80% service line. Budget for
+      replacement.
+    ! Only 14 cycles, yet SSD shows heavy use (3100 h, 96 TB written):
+      battery replaced, count reset, or always plugged in.
+```
+
+The full report continues with the checks that passed and the raw numbers.
+
+## Options
+
+| Command | What it does |
+|---|---|
+| `mac-check` | Full report |
+| `mac-check --battery-test 5` | Adds a 5 minute load test. Unplug the charger first |
+| `mac-check --redact` | Hides serial numbers, for sharing the report |
+| `sudo mac-check` | Also asks Apple whether a company or school manages the Mac (needs internet) |
+
+To use options without installing: `curl -fsSL <mac-check.sh URL> | bash -s -- --redact`
+
+**Do the load test.** A well-faked battery chip can pass every number check, but a worn battery usually gives itself away under load. Start at 30-60% charge, because even weak batteries look fine when full.
+
+## What it checks
+
+| Trick or problem | How it is caught |
+|---|---|
+| Cycle count reset | Few cycles, but a worn battery or heavy SSD use |
+| Battery capacity reset | Many cycles, but about 100% health |
+| Faked health percentage | macOS figure disagrees with raw battery capacity |
+| Replaced or wrong battery | Battery date or design capacity does not fit the Mac |
+| Replaced screen | Display ID differs from the factory record |
+| Lying about age | Date inside the Apple factory certificate stored on the Mac |
+| Worn or failing SSD | SMART wear, media errors, power-on hours |
+| Modified macOS | System Integrity Protection, sealed system volume, tool signatures |
+| Locked or company-owned Mac | Activation Lock and device management status |
+
+## Limits
+
+- **It gives evidence, not proof.** The factory certificate's date is read, but its signature is not verified. A skilled attacker could defeat these checks.
+- **Purchase date is an estimate** based on activation. After a recent erase you only get the manufacture date. Check the serial at [checkcoverage.apple.com](https://checkcoverage.apple.com).
+- **Tested on one Mac so far:** a 15" MacBook Air M2 on macOS 27.3. Intel Macs get fewer checks, and some have no readable SSD data.
+- **Apple SSDs under-report hours.** They appear to count active time only.
+- **The condition score is a rule of thumb** for battery and SSD. It is not an Apple standard.
+
+For the best protection, have the seller erase the Mac in front of you, set it up over Wi-Fi, then run mac-check.
+
+## Privacy
+
+mac-check sends nothing anywhere. The one exception is running it with `sudo`, which makes macOS ask Apple about device management. Reports contain serial numbers unless you use `--redact`.
+
+## Development
+
+macOS has no built-in command for SSD SMART data, so `mac-check.sh` embeds a small compiled helper. Its source is `src/nvme_smart.c`, and you can rebuild it yourself:
+
+```sh
+./build.sh       # needs Xcode command line tools
+./tests/run.sh   # feeds fake tampered readings to the script
+```
+
+Edit `src/template.sh`, not `mac-check.sh`. Reports from other Mac models are welcome as issues; please use `--redact`.
+
+## License
+
+[MIT](LICENSE)
